@@ -673,6 +673,7 @@ pub struct Solution {
     /// Distance to mate in plies; -1 for draws.
     pub dtm: Vec<i32>,
     pub edges: usize,
+    pub canonical: bool,
 }
 
 impl Solution {
@@ -683,7 +684,12 @@ impl Solution {
         self.keys.is_empty()
     }
     pub fn lookup(&self, pos: &Position) -> Option<Outcome> {
-        let &idx = self.index.get(&pos.key())?;
+        let key = if self.canonical {
+            canonical_key(pos)
+        } else {
+            pos.key()
+        };
+        let &idx = self.index.get(&key)?;
         Some(match self.value[idx as usize] {
             1 => Outcome::Win(self.dtm[idx as usize]),
             -1 => Outcome::Loss(self.dtm[idx as usize]),
@@ -857,9 +863,20 @@ fn distribute_hands(
 /// forever therefore does not gain a draw in a real game even though the
 /// position is a graph-theoretic draw; see README.
 pub fn solve(material: [u8; 7]) -> Solution {
+    solve_canonical(material, true)
+}
+
+/// Solve with optional mirror-symmetry canonicalisation. With
+/// canonicalisation, only the smaller of each mirror pair of keys is
+/// stored; successors are mapped to their canonical representative.
+/// Outcomes and DTM are mirror-invariant, so results are identical.
+pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
     let timing = std::env::var_os("SH33_TIMING").is_some();
     let t0 = std::time::Instant::now();
-    let keys = enumerate_positions(material);
+    let mut keys = enumerate_positions(material);
+    if canonical {
+        keys.retain(|&k| k == canonical_key(&Position::from_key(k)));
+    }
     if timing {
         eprintln!("[timing] enumerate {} positions: {:.3}s", keys.len(), t0.elapsed().as_secs_f64());
     }
@@ -894,7 +911,12 @@ pub fn solve(material: [u8; 7]) -> Solution {
                         legal_moves_into(&pos, &mut move_buf);
                         for &mv in &move_buf {
                             let next = apply(&pos, mv);
-                            if let Some(&j) = index.get(&next.key()) {
+                            let next_key = if canonical {
+                                canonical_key(&next)
+                            } else {
+                                next.key()
+                            };
+                            if let Some(&j) = index.get(&next_key) {
                                 if !seen.contains(&j) {
                                     seen.push(j);
                                 }
@@ -982,7 +1004,7 @@ pub fn solve(material: [u8; 7]) -> Solution {
     if timing {
         eprintln!("[timing] retrograde done: {:.3}s", t0.elapsed().as_secs_f64());
     }
-    Solution { material, keys, index, value, dtm, edges: total_edges }
+    Solution { material, keys, index, value, dtm, edges: total_edges, canonical }
 }
 
 impl Solution {
@@ -1030,7 +1052,7 @@ impl Solution {
                 buf[off + 17..off + 21].try_into().map_err(|_| bad())?,
             ));
         }
-        Ok(Solution { material, keys, index, value, dtm, edges: 0 })
+        Ok(Solution { material, keys, index, value, dtm, edges: 0, canonical: true })
     }
 }
 

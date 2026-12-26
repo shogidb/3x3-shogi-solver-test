@@ -71,13 +71,33 @@ fn main() {
         }
         Some("all") => {
             let start = Instant::now();
-            let mut total_positions = 0usize;
-            let mut total_edges = 0usize;
-            for material in all_materials() {
-                let solution = report(material);
-                total_positions += solution.len();
-                total_edges += solution.edges;
-            }
+            let materials = all_materials();
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(materials.len());
+            let chunk = materials.len().div_ceil(threads);
+            let (total_positions, total_edges) = std::thread::scope(|scope| {
+                let handles: Vec<_> = materials
+                    .chunks(chunk)
+                    .map(|part| {
+                        scope.spawn(move || {
+                            let mut positions = 0usize;
+                            let mut edges = 0usize;
+                            for &material in part {
+                                let solution = report(material);
+                                positions += solution.len();
+                                edges += solution.edges;
+                            }
+                            (positions, edges)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .fold((0, 0), |(p, e), (pp, ee)| (p + pp, e + ee))
+            });
             println!(
                 "TOTAL materials {} positions {} edges {} time {:.3}s",
                 all_materials().len(),

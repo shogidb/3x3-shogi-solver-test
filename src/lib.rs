@@ -327,6 +327,10 @@ fn slide_dirs(kind: u8, _promoted: bool) -> &'static [(i32, i32)] {
 
 /// Bitboard of squares attacked by the piece on `sq`, given total occupancy.
 pub fn attack_mask(pos: &Position, sq: usize) -> u16 {
+    attack_mask_with_occupancy(pos, sq, pos.occupancy(SENTE) | pos.occupancy(GOTE))
+}
+
+fn attack_mask_with_occupancy(pos: &Position, sq: usize, occupancy: u16) -> u16 {
     let c = pos.board[sq];
     if c == 0 {
         return 0;
@@ -336,7 +340,6 @@ pub fn attack_mask(pos: &Position, sq: usize) -> u16 {
     let promoted = cell_promoted(c);
     let sign = if owner == SENTE { 1 } else { -1 };
     let (f, r) = (file_of(sq), rank_of(sq));
-    let occupancy = pos.occupancy(SENTE) | pos.occupancy(GOTE);
     let mut mask = 0u16;
     for &(df, dr) in step_offsets(kind, promoted) {
         let (nf, nr) = (f + df, r + dr * sign);
@@ -361,12 +364,13 @@ pub fn attack_mask(pos: &Position, sq: usize) -> u16 {
 
 /// All squares attacked by `owner` (bitboard).
 pub fn attacked_by(pos: &Position, owner: u8) -> u16 {
+    let occupancy = pos.occupancy(SENTE) | pos.occupancy(GOTE);
     let mut mask = 0u16;
     let mut bb = pos.occupancy(owner);
     while bb != 0 {
         let sq = bb.trailing_zeros() as usize;
         bb &= bb - 1;
-        mask |= attack_mask(pos, sq);
+        mask |= attack_mask_with_occupancy(pos, sq, occupancy);
     }
     mask
 }

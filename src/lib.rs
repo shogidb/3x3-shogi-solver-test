@@ -476,11 +476,23 @@ pub fn legal_moves(pos: &Position) -> Vec<Move> {
     legal_moves_inner(pos, 0)
 }
 
+fn legal_moves_into(pos: &Position, buf: &mut Vec<Move>) {
+    pseudo_moves_into(pos, buf);
+    buf.retain(|&mv| move_is_legal(pos, mv, 0));
+}
+
 fn pseudo_moves(pos: &Position) -> Vec<Move> {
+    let mut moves = Vec::with_capacity(32);
+    pseudo_moves_into(pos, &mut moves);
+    moves
+}
+
+fn pseudo_moves_into(pos: &Position, moves: &mut Vec<Move>) {
+    moves.clear();
     let mover = pos.turn;
     let own = pos.occupancy(mover);
     let enemy = pos.occupancy(1 - mover);
-    let mut moves = Vec::with_capacity(32);
+    let occupancy = own | enemy;
 
     // Board moves.
     let mut bb = own;
@@ -490,7 +502,7 @@ fn pseudo_moves(pos: &Position) -> Vec<Move> {
         let c = pos.board[from];
         let kind = cell_kind(c);
         let promoted = cell_promoted(c);
-        let mut targets = attack_mask(pos, from) & !own;
+        let mut targets = attack_mask_with_occupancy(pos, from, occupancy) & !own;
         // The enemy king is never captured; checkmate ends the game first.
         if let Some(eksq) = pos.king_square(1 - mover) {
             targets &= !(1 << eksq);
@@ -544,7 +556,6 @@ fn pseudo_moves(pos: &Position) -> Vec<Move> {
             moves.push(Move { from: None, to, kind, promote: false });
         }
     }
-    moves
 }
 
 fn move_is_legal(pos: &Position, mv: Move, uchifuzume_depth: u32) -> bool {
@@ -875,10 +886,13 @@ pub fn solve(material: [u8; 7]) -> Solution {
                     let mut edges: Vec<u32> = Vec::new();
                     let mut offsets = Vec::with_capacity(part.len() + 1);
                     offsets.push(0);
+                    let mut move_buf: Vec<Move> = Vec::with_capacity(32);
+                    let mut seen: Vec<u32> = Vec::new();
                     for &k in part {
                         let pos = Position::from_key(k);
-                        let mut seen: Vec<u32> = Vec::new();
-                        for mv in legal_moves(&pos) {
+                        seen.clear();
+                        legal_moves_into(&pos, &mut move_buf);
+                        for &mv in &move_buf {
                             let next = apply(&pos, mv);
                             if let Some(&j) = index.get(&next.key()) {
                                 if !seen.contains(&j) {

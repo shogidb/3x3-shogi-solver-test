@@ -476,7 +476,7 @@ pub fn legal_moves(pos: &Position) -> Vec<Move> {
     legal_moves_inner(pos, 0)
 }
 
-fn legal_moves_inner(pos: &Position, uchifuzume_depth: u32) -> Vec<Move> {
+fn pseudo_moves(pos: &Position) -> Vec<Move> {
     let mover = pos.turn;
     let own = pos.occupancy(mover);
     let enemy = pos.occupancy(1 - mover);
@@ -544,27 +544,40 @@ fn legal_moves_inner(pos: &Position, uchifuzume_depth: u32) -> Vec<Move> {
             moves.push(Move { from: None, to, kind, promote: false });
         }
     }
+    moves
+}
 
-    // King safety, then uchifuzume.
-    moves.retain(|&mv| {
-        let next = apply(pos, mv);
-        if in_check(&next, mover) {
+fn move_is_legal(pos: &Position, mv: Move, uchifuzume_depth: u32) -> bool {
+    let mover = pos.turn;
+    let next = apply(pos, mv);
+    if in_check(&next, mover) {
+        return false;
+    }
+    if mv.is_drop() && mv.kind == PAWN && uchifuzume_depth < 8 {
+        // Uchifuzume: illegal only if the pawn drop checkmates. A dropped
+        // pawn checks only the square directly ahead, so most pawn drops
+        // skip the evasion search entirely.
+        let ahead_rank = rank_of(mv.to) + if mover == SENTE { -1 } else { 1 };
+        let gives_check = on_board(file_of(mv.to), ahead_rank)
+            && pos.king_square(1 - mover) == Some((ahead_rank * 3 + file_of(mv.to)) as usize);
+        if gives_check && !has_legal_move(&next, uchifuzume_depth + 1) {
             return false;
         }
-        if mv.is_drop() && mv.kind == PAWN && uchifuzume_depth < 8 {
-            // Illegal only if it is checkmate: opponent in check with no
-            // legal evasion. A pawn drop giving check that the opponent
-            // can answer (capture, block is impossible adjacent, move the
-            // king, capture with another piece, interpose) is legal.
-            if in_check(&next, next.turn)
-                && legal_moves_inner(&next, uchifuzume_depth + 1).is_empty()
-            {
-                return false;
-            }
-        }
-        true
-    });
-    moves
+    }
+    true
+}
+
+fn has_legal_move(pos: &Position, uchifuzume_depth: u32) -> bool {
+    pseudo_moves(pos)
+        .into_iter()
+        .any(|mv| move_is_legal(pos, mv, uchifuzume_depth))
+}
+
+fn legal_moves_inner(pos: &Position, uchifuzume_depth: u32) -> Vec<Move> {
+    pseudo_moves(pos)
+        .into_iter()
+        .filter(|&mv| move_is_legal(pos, mv, uchifuzume_depth))
+        .collect()
 }
 
 /// Static legality of a position (reachability conditions used by the
@@ -833,7 +846,12 @@ fn distribute_hands(
 /// forever therefore does not gain a draw in a real game even though the
 /// position is a graph-theoretic draw; see README.
 pub fn solve(material: [u8; 7]) -> Solution {
+    let timing = std::env::var_os("SH33_TIMING").is_some();
+    let t0 = std::time::Instant::now();
     let keys = enumerate_positions(material);
+    if timing {
+        eprintln!("[timing] enumerate {} positions: {:.3}s", keys.len(), t0.elapsed().as_secs_f64());
+    }
     let n = keys.len();
     let mut index: KeyMap = HashMap::default();
     index.reserve(n * 2);
@@ -841,26 +859,60 @@ pub fn solve(material: [u8; 7]) -> Solution {
         index.insert(k, i as u32);
     }
 
-    // Forward edges, then reverse CSR.
+    // Forward edges (parallel over position chunks), then reverse CSR.
+    let threads = std::thread::available_parallelism()
+        .map(|t| t.get())
+        .unwrap_or(1)
+        .min(n.max(1));
+    let chunk = n.div_ceil(threads);
+    let parts: Vec<(Vec<u32>, Vec<u32>, Vec<u32>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = keys
+            .chunks(chunk)
+            .map(|part| {
+                let index = &index;
+                scope.spawn(move || {
+                    let mut out_degree = Vec::with_capacity(part.len());
+                    let mut edges: Vec<u32> = Vec::new();
+                    let mut offsets = Vec::with_capacity(part.len() + 1);
+                    offsets.push(0);
+                    for &k in part {
+                        let pos = Position::from_key(k);
+                        let mut seen: Vec<u32> = Vec::new();
+                        for mv in legal_moves(&pos) {
+                            let next = apply(&pos, mv);
+                            if let Some(&j) = index.get(&next.key()) {
+                                if !seen.contains(&j) {
+                                    seen.push(j);
+                                }
+                            }
+                        }
+                        out_degree.push(seen.len() as u32);
+                        edges.extend_from_slice(&seen);
+                        offsets.push(edges.len() as u32);
+                    }
+                    (out_degree, edges, offsets)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
     let mut out_degree = vec![0u32; n];
     let mut edges: Vec<u32> = Vec::new();
     let mut edge_offsets = vec![0u32; n + 1];
-    for (i, &k) in keys.iter().enumerate() {
-        let pos = Position::from_key(k);
-        let mut seen: Vec<u32> = Vec::new();
-        for mv in legal_moves(&pos) {
-            let next = apply(&pos, mv);
-            if let Some(&j) = index.get(&next.key()) {
-                if !seen.contains(&j) {
-                    seen.push(j);
-                }
-            }
+    let mut base = 0usize;
+    for (part_degree, part_edges, part_offsets) in parts {
+        let part_len = part_degree.len();
+        out_degree[base..base + part_len].copy_from_slice(&part_degree);
+        for i in 0..part_len {
+            edge_offsets[base + i + 1] = edges.len() as u32 + part_offsets[i + 1];
         }
-        out_degree[i] = seen.len() as u32;
-        edges.extend_from_slice(&seen);
-        edge_offsets[i + 1] = edges.len() as u32;
+        edges.extend_from_slice(&part_edges);
+        base += part_len;
     }
     let total_edges = edges.len();
+    if timing {
+        eprintln!("[timing] edges {}: {:.3}s", total_edges, t0.elapsed().as_secs_f64());
+    }
 
     let mut reverse_offsets = vec![0u32; n + 1];
     for &j in &edges {
@@ -913,6 +965,9 @@ pub fn solve(material: [u8; 7]) -> Solution {
         }
     }
 
+    if timing {
+        eprintln!("[timing] retrograde done: {:.3}s", t0.elapsed().as_secs_f64());
+    }
     Solution { material, keys, index, value, dtm, edges: total_edges }
 }
 

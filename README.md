@@ -139,8 +139,12 @@ including continuous check.
 
 ## Next stages
 
-- Larger material signatures (5, 6, ... non-king pieces), with symmetry
-  canonicalisation and parallel enumeration/propagation.
-- Persistent tablebase files per signature.
+- Larger material signatures (5, 6, ... non-king pieces). Position count
+  grows steeply with piece count, so this needs symmetry canonicalisation
+  (mirror symmetry already halves the space in principle), parallel
+  enumeration, and memory-lean edge storage. Edge generation is already
+  parallelised over position chunks.
+- Persistent tablebase files per signature (`build` / `probe` commands
+  exist; `SH33_TIMING=1` prints phase timings).
 - Continuous-check-aware solving (history-dependent adjudication is
   implemented; folding it into the graph solution is open).

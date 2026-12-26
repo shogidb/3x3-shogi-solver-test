@@ -41,25 +41,25 @@ Standard shogi rules on a 3×3 board:
 - Pieces: king, rook, bishop, gold, silver, knight, lance, pawn, and
   their promoted forms, moving as in shogi.
 - Promotion zone is the enemy home rank only (one rank): sente promotes
-  on rank 1 (rank 1), gote on rank 3 (rank 3), when moving into, out of,
+  on rank 1, gote on rank 3, when moving into, out of,
   or within that rank. Promotion is optional unless the piece would
   otherwise be dead (pawn/lance on the last rank, knight on the last
   two ranks), in which case it is forced.
 - Captured pieces go to the capturer's hand (unpromoted) and may be
   dropped on any empty square, subject to:
-  - **nifu** (二歩): no second unpromoted pawn on a file with an own
+  - **nifu**: no second unpromoted pawn on a file with an own
     unpromoted pawn;
-  - **dead pieces** (行き所のない駒): no pawn/lance drop on the last
+  - **dead pieces**: no pawn/lance drop on the last
     rank, no knight drop on the last two ranks;
-  - **uchifuzume** (打ち歩詰め): a pawn drop that checkmates is illegal.
-- Leaving one's own king in check is illegal (王手放置禁止). The enemy
+  - **uchifuzume**: a pawn drop that checkmates is illegal.
+- Leaving one's own king in check is illegal. The enemy
   king is never captured; checkmate ends the game. Having no legal move
   loses, checkmated or not.
-- **Sennichite** (千日手): fourfold repetition of the same position
+- **Sennichite**: fourfold repetition of the same position
   (board, hands, turn) is a draw in the graph solution — unresolved
   positions after retrograde propagation are exactly the positions from
   which neither side can force mate, so optimal play cycles.
-  **Continuous-check repetition** (連続王手の千日手) is a loss for the
+  **Continuous-check repetition** is a loss for the
   checking side in an actual game. That is a property of the game
   history, not of a single position, so it is adjudicated separately
   (`adjudicate_repetition`): if one player's moves in the repetition
@@ -95,7 +95,7 @@ k2/3/2K b SPsp
 ```
 
 Ranks are written from gote's home rank (rank 1) to sente's (rank 3),
-files from 三筋 to 一筋, as in SFEN.
+files from file 3 to file 1, as in SFEN.
 
 ## Usage
 

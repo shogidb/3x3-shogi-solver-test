@@ -21,8 +21,9 @@
 <body>
 <h1>3三将棋 strong solving</h1>
 <p>歩2枚・銀2枚・玉2枚（盤面＋持ち駒合計）の部分空間の全局面について、
-勝敗・詰みまでの手数・最適手を後退解析で求めた結果を表示する。
-合法手をクリックすると遷移先局面へ進む。緑枠が最適手。</p>
+勝敗・詰みまでの手数 \(d\)（DTM、単位は手）・最適手を後退解析で求めた結果を表示する。
+合法手をクリックすると遷移先局面へ進む。緑枠が最適手。
+盤面だけでも各マス29通りで \(29^9 \approx 1.45 \times 10^{13}\) 通りある。</p>
 <p id="status">読み込み中…</p>
 <div id="board"></div>
 <p id="hands"></p>
@@ -37,6 +38,13 @@
 <p>局面表記はSFENの3x3版：段を <code>/</code> で区切り、先手大文字・後手小文字、
 成り駒は <code>+</code>、次に手番 <code>b</code>/<code>w</code>、最後に持ち駒。
 例 <code>k2/3/2K b SPsp</code> は先手の27手詰め勝ち。</p>
+<script>
+  MathJax = {
+    tex: { inlineMath: [["\\(", "\\)"]] },
+    output: { fontExtensions: ["mathjax-euler"] }
+  };
+</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@4.1.3/tex-chtml.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

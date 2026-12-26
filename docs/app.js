@@ -346,6 +346,12 @@ if (typeof document !== "undefined") {
       (inCheck(current, current.turn) ? "（王手）" : "");
     const result = lookup(current);
     $("outcome").textContent = outcomeText(current, result);
+    if (result && result.dtm !== null && window.MathJax && MathJax.typesetPromise) {
+      const span = document.createElement("span");
+      span.textContent = ` \\(d = ${result.dtm}\\)`;
+      $("outcome").appendChild(span);
+      MathJax.typesetPromise([span]).catch(() => {});
+    }
     const movesDiv = $("moves");
     movesDiv.innerHTML = "";
     for (const mv of legalMoves(current)) {

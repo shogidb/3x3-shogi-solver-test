@@ -23,10 +23,16 @@ side not to move not in check, no nifu, no dead pieces) and the material
 signature cut this down to a tractable size per stage.
 
 First focus: **3三将棋 material — 2 pawns, 2 silvers, 2 kings in total**
-(board + hands), signature `SSPP`. This subspace is already solved
-exactly (see results below). The solver itself is general: any material
-signature can be given, e.g. `solve RRBB`, and `query` derives the
-signature from an arbitrary input position.
+(board + hands), signature `SSPP`. This subspace is solved exactly
+(see results below) and browsable on GitHub Pages, with legal-move
+navigation and optimal moves marked:
+
+https://yuuki7.github.io/shogi-test/
+
+The solver itself is general: any material signature can be given, e.g.
+`solve RRBB`, and `query` derives the signature from an arbitrary input
+position. A five-piece signature (`GSSPP`, 15.9M positions) is also
+solved.
 
 ## Rules
 
@@ -119,6 +125,10 @@ cargo test --release
 ## Results so far
 
 Release build, shared 1.5-CPU VM (times vary with load):
+
+Full (non-canonical) counts; the solver now canonicalises under
+mirror symmetry, storing about half as many positions
+(`SSPP`: 1,058,690 canonical positions).
 
 | material | positions | edges | win (side to move) | loss | draw | max DTM | time |
 |---|---:|---:|---:|---:|---:|---:|---:|

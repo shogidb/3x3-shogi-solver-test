@@ -1141,6 +1141,13 @@ pub fn adjudicate_repetition(history: &[(u128, u8, bool)]) -> Repetition {
     Repetition::Draw
 }
 
+/// Canonical key under left-right mirror symmetry. Enumeration under
+/// this canonicalisation is the planned next optimisation for larger
+/// material signatures; outcomes are mirror-invariant (tested).
+pub fn canonical_key(pos: &Position) -> u128 {
+    pos.key().min(mirror(pos).key())
+}
+
 /// Mirror a position left-right (file f -> 2 - f). Outcome must be equal.
 pub fn mirror(pos: &Position) -> Position {
     let mut board = [0u8; 9];

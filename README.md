@@ -118,11 +118,12 @@ cargo test --release
 
 ## Results so far
 
-Material `SSPP` (2 silvers, 2 pawns, 2 kings), release build:
+Release build, shared 1.5-CPU VM (times vary with load):
 
-| positions | edges | win (side to move) | loss | draw | max DTM | time |
-|---:|---:|---:|---:|---:|---:|---:|
-| 2,116,428 | 6,292,584 | 997,294 | 1,098,178 | 20,956 | 49 plies | ≈8 s |
+| material | positions | edges | win (side to move) | loss | draw | max DTM | time |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `SSPP` | 2,116,428 | 6,292,584 | 997,294 | 1,098,178 | 20,956 | 49 plies | ≈8 s |
+| `GSSPP` | 15,894,412 | 46,467,532 | 6,839,078 | 8,994,012 | 61,322 | 64 plies | ≈88 s |
 
 Example: `k2/3/2K b SPsp` (kings in opposite corners, silver + pawn in
 each hand, sente to move) is a sente win in 27 plies, best move `S*2b`.

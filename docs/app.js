@@ -1,0 +1,393 @@
+"use strict";
+// 3x3 shogi (SSPP subspace: 2 silvers, 2 pawns, 2 kings) strong-solution UI.
+// Move generation mirrors the Rust solver exactly (nifu, dead pieces,
+// forced promotion, uchifuzume, king safety). Outcomes come from the
+// compact tablebase sspp.tb (canonical mirror-symmetry keys).
+
+const SENTE = 0, GOTE = 1;
+const KING = 0, ROOK = 1, BISHOP = 2, GOLD = 3, SILVER = 4, KNIGHT = 5, LANCE = 6, PAWN = 7;
+const LETTERS = ["K", "R", "B", "G", "S", "N", "L", "P"];
+const KANJI = ["玉", "飛", "角", "金", "銀", "桂", "香", "歩"];
+const PROMOTED_KANJI = ["玉", "竜", "馬", "金", "全", "圭", "杏", "と"];
+
+const cell = (kind, owner, promoted) => 1 + ((kind * 2 + owner) * 2 + (promoted ? 1 : 0));
+const cellKind = (c) => Math.floor((c - 1) / 4);
+const cellOwner = (c) => Math.floor((c - 1) / 2) % 2;
+const cellPromoted = (c) => (c - 1) % 2 === 1;
+const fileOf = (sq) => sq % 3;
+const rankOf = (sq) => Math.floor(sq / 3);
+const onBoard = (f, r) => f >= 0 && f < 3 && r >= 0 && r < 3;
+
+function emptyPosition(turn) {
+  return { board: new Array(9).fill(0), hands: [new Array(7).fill(0), new Array(7).fill(0)], turn };
+}
+
+function parseSfen(s) {
+  const parts = s.trim().split(/\s+/);
+  if (parts.length !== 3) throw new Error("expected '<board> <b|w> <hands>'");
+  const pos = emptyPosition(SENTE);
+  const ranks = parts[0].split("/");
+  if (ranks.length !== 3) throw new Error("board must have 3 ranks");
+  ranks.forEach((row, rank) => {
+    let file = 0;
+    for (let i = 0; i < row.length; i++) {
+      const ch = row[i];
+      if (ch >= "0" && ch <= "9") { file += Number(ch); continue; }
+      let promoted = false;
+      let letter = ch;
+      if (ch === "+") { promoted = true; letter = row[++i]; }
+      const kind = LETTERS.indexOf(letter.toUpperCase());
+      if (kind < 0 || file >= 3) throw new Error("bad board");
+      pos.board[rank * 3 + file] = cell(kind, letter === letter.toUpperCase() ? SENTE : GOTE, promoted);
+      file++;
+    }
+    if (file !== 3) throw new Error("rank must have 3 squares");
+  });
+  pos.turn = parts[1] === "b" ? SENTE : parts[1] === "w" ? GOTE : (() => { throw new Error("bad turn"); })();
+  if (parts[2] !== "-") {
+    let count = 1;
+    for (const ch of parts[2]) {
+      if (ch >= "0" && ch <= "9") { count = Number(ch); continue; }
+      const kind = LETTERS.indexOf(ch.toUpperCase());
+      if (kind <= 0) throw new Error("bad hand piece");
+      pos.hands[ch === ch.toUpperCase() ? SENTE : GOTE][kind - 1] += count;
+      count = 1;
+    }
+  }
+  return pos;
+}
+
+function toSfen(pos) {
+  let out = "";
+  for (let rank = 0; rank < 3; rank++) {
+    let empty = 0;
+    for (let file = 0; file < 3; file++) {
+      const c = pos.board[rank * 3 + file];
+      if (!c) { empty++; continue; }
+      if (empty) { out += empty; empty = 0; }
+      if (cellPromoted(c)) out += "+";
+      const letter = LETTERS[cellKind(c)];
+      out += cellOwner(c) === SENTE ? letter : letter.toLowerCase();
+    }
+    if (empty) out += empty;
+    if (rank < 2) out += "/";
+  }
+  out += " " + (pos.turn === SENTE ? "b" : "w") + " ";
+  let hands = "";
+  for (const owner of [SENTE, GOTE]) {
+    for (let kind = 1; kind <= 7; kind++) {
+      const n = pos.hands[owner][kind - 1];
+      if (n) hands += (n > 1 ? n : "") + (owner === SENTE ? LETTERS[kind] : LETTERS[kind].toLowerCase());
+    }
+  }
+  return out + (hands || "-");
+}
+
+function occupancy(pos, owner) {
+  let bb = 0;
+  pos.board.forEach((c, sq) => { if (c && cellOwner(c) === owner) bb |= 1 << sq; });
+  return bb;
+}
+function kingSquare(pos, owner) {
+  const i = pos.board.findIndex((c) => c && cellKind(c) === KING && cellOwner(c) === owner);
+  return i < 0 ? null : i;
+}
+
+function stepOffsets(kind, promoted) {
+  const KING_S = [[-1,-1],[0,-1],[1,-1],[-1,0],[1,0],[-1,1],[0,1],[1,1]];
+  const GOLD_S = [[-1,-1],[0,-1],[1,-1],[-1,0],[1,0],[0,1]];
+  if (kind === KING) return KING_S;
+  if (kind === GOLD) return GOLD_S;
+  if (promoted && [SILVER, KNIGHT, LANCE, PAWN].includes(kind)) return GOLD_S;
+  if (kind === SILVER && !promoted) return [[-1,-1],[0,-1],[1,-1],[-1,1],[1,1]];
+  if (kind === KNIGHT && !promoted) return [[-1,-2],[1,-2]];
+  if (kind === PAWN && !promoted) return [[0,-1]];
+  if (kind === ROOK && promoted) return [[-1,-1],[1,-1],[-1,1],[1,1]];
+  if (kind === BISHOP && promoted) return [[0,-1],[0,1],[-1,0],[1,0]];
+  return [];
+}
+function slideDirs(kind, promoted) {
+  if (kind === ROOK) return [[0,-1],[0,1],[-1,0],[1,0]];
+  if (kind === BISHOP) return [[-1,-1],[1,-1],[-1,1],[1,1]];
+  if (kind === LANCE && !promoted) return [[0,-1]];
+  return [];
+}
+
+function attackMask(pos, sq, occ) {
+  const c = pos.board[sq];
+  if (!c) return 0;
+  const kind = cellKind(c), owner = cellOwner(c), promoted = cellPromoted(c);
+  const sign = owner === SENTE ? 1 : -1;
+  const f = fileOf(sq), r = rankOf(sq);
+  let mask = 0;
+  for (const [df, dr] of stepOffsets(kind, promoted)) {
+    const nf = f + df, nr = r + dr * sign;
+    if (onBoard(nf, nr)) mask |= 1 << (nr * 3 + nf);
+  }
+  for (const [df, dr] of slideDirs(kind, promoted)) {
+    let nf = f + df, nr = r + dr * sign;
+    while (onBoard(nf, nr)) {
+      const target = nr * 3 + nf;
+      mask |= 1 << target;
+      if (occ & (1 << target)) break;
+      nf += df; nr += dr * sign;
+    }
+  }
+  return mask;
+}
+
+function inCheck(pos, owner) {
+  const ksq = kingSquare(pos, owner);
+  if (ksq === null) return false;
+  const occ = occupancy(pos, SENTE) | occupancy(pos, GOTE);
+  let bb = occupancy(pos, 1 - owner);
+  while (bb) {
+    const sq = Math.log2(bb & -bb);
+    bb &= bb - 1;
+    if (attackMask(pos, sq, occ) & (1 << ksq)) return true;
+  }
+  return false;
+}
+
+const promotable = (kind) => [ROOK, BISHOP, SILVER, KNIGHT, LANCE, PAWN].includes(kind);
+const inPromotionZone = (owner, sq) => rankOf(sq) === (owner === SENTE ? 0 : 2);
+function isDeadSquare(kind, owner, sq) {
+  const r = rankOf(sq);
+  if (kind === PAWN || kind === LANCE) return r === (owner === SENTE ? 0 : 2);
+  if (kind === KNIGHT) return owner === SENTE ? r <= 1 : r >= 1;
+  return false;
+}
+
+function apply(pos, mv) {
+  const next = { board: pos.board.slice(), hands: [pos.hands[0].slice(), pos.hands[1].slice()], turn: 1 - pos.turn };
+  const mover = pos.turn;
+  if (mv.from !== null) {
+    const c = next.board[mv.from];
+    next.board[mv.from] = 0;
+    const captured = next.board[mv.to];
+    if (captured) next.hands[mover][cellKind(captured) - 1]++;
+    next.board[mv.to] = cell(cellKind(c), mover, cellPromoted(c) || mv.promote);
+  } else {
+    next.hands[mover][mv.kind - 1]--;
+    next.board[mv.to] = cell(mv.kind, mover, false);
+  }
+  return next;
+}
+
+function pseudoMoves(pos) {
+  const mover = pos.turn;
+  const own = occupancy(pos, mover), enemy = occupancy(pos, 1 - mover);
+  const occ = own | enemy;
+  const moves = [];
+  let bb = own;
+  while (bb) {
+    const from = Math.log2(bb & -bb);
+    bb &= bb - 1;
+    const c = pos.board[from], kind = cellKind(c), promoted = cellPromoted(c);
+    let targets = attackMask(pos, from, occ) & ~own;
+    const eksq = kingSquare(pos, 1 - mover);
+    if (eksq !== null) targets &= ~(1 << eksq);
+    while (targets) {
+      const to = Math.log2(targets & -targets);
+      targets &= targets - 1;
+      const canPromote = promotable(kind) && !promoted &&
+        (inPromotionZone(mover, from) || inPromotionZone(mover, to));
+      const mustPromote = promotable(kind) && !promoted && isDeadSquare(kind, mover, to);
+      if (mustPromote) moves.push({ from, to, kind, promote: true });
+      else {
+        moves.push({ from, to, kind, promote: false });
+        if (canPromote) moves.push({ from, to, kind, promote: true });
+      }
+    }
+  }
+  for (let kind = ROOK; kind <= PAWN; kind++) {
+    if (!pos.hands[mover][kind - 1]) continue;
+    for (let to = 0; to < 9; to++) {
+      if (occ & (1 << to)) continue;
+      if (isDeadSquare(kind, mover, to)) continue;
+      if (kind === PAWN) {
+        const file = fileOf(to);
+        let nifu = false;
+        for (let rank = 0; rank < 3; rank++) {
+          const c = pos.board[rank * 3 + file];
+          if (c && cellKind(c) === PAWN && cellOwner(c) === mover && !cellPromoted(c)) nifu = true;
+        }
+        if (nifu) continue;
+      }
+      moves.push({ from: null, to, kind, promote: false });
+    }
+  }
+  return moves;
+}
+
+function moveIsLegal(pos, mv, depth) {
+  const mover = pos.turn;
+  const next = apply(pos, mv);
+  if (inCheck(next, mover)) return false;
+  if (mv.from === null && mv.kind === PAWN && depth < 8) {
+    const aheadRank = rankOf(mv.to) + (mover === SENTE ? -1 : 1);
+    const givesCheck = onBoard(fileOf(mv.to), aheadRank) &&
+      kingSquare(pos, 1 - mover) === aheadRank * 3 + fileOf(mv.to);
+    if (givesCheck && !hasLegalMove(next, depth + 1)) return false;
+  }
+  return true;
+}
+function hasLegalMove(pos, depth) {
+  return pseudoMoves(pos).some((mv) => moveIsLegal(pos, mv, depth));
+}
+function legalMoves(pos) {
+  return pseudoMoves(pos).filter((mv) => moveIsLegal(pos, mv, 0));
+}
+
+function moveToUsi(mv) {
+  const sq = (s) => `${3 - fileOf(s)}${"abc"[rankOf(s)]}`;
+  return mv.from !== null
+    ? `${sq(mv.from)}${sq(mv.to)}${mv.promote ? "+" : ""}`
+    : `${LETTERS[mv.kind]}*${sq(mv.to)}`;
+}
+
+function positionKey(pos) {
+  let k = 0n;
+  pos.board.forEach((c, i) => { k |= BigInt(c) << BigInt(i * 6); });
+  let shift = 54n;
+  for (const owner of [0, 1]) {
+    for (let kind = 0; kind < 7; kind++) {
+      k |= BigInt(pos.hands[owner][kind]) << shift;
+      shift += 2n;
+    }
+  }
+  if (pos.turn === GOTE) k |= 1n << shift;
+  return k;
+}
+function mirror(pos) {
+  const board = new Array(9).fill(0);
+  for (let rank = 0; rank < 3; rank++)
+    for (let file = 0; file < 3; file++)
+      board[rank * 3 + (2 - file)] = pos.board[rank * 3 + file];
+  return { board, hands: pos.hands, turn: pos.turn };
+}
+function canonicalKey(pos) {
+  const a = positionKey(pos), b = positionKey(mirror(pos));
+  return a < b ? a : b;
+}
+
+// Tablebase: header 24 bytes, then 12 bytes/position sorted by key.
+let table = null;
+async function loadTable() {
+  const res = await fetch("sspp.tb");
+  if (!res.ok) throw new Error("tablebase fetch failed");
+  const buf = new Uint8Array(await res.arrayBuffer());
+  const view = new DataView(buf.buffer);
+  const n = Number(view.getBigUint64(16, true));
+  table = new Map();
+  for (let i = 0; i < n; i++) {
+    const off = 24 + i * 12;
+    let key = 0n;
+    for (let b = 10; b >= 0; b--) key = (key << 8n) | BigInt(buf[off + b]);
+    table.set(key, buf[off + 11]);
+  }
+  return n;
+}
+function lookup(pos) {
+  if (!table) return null;
+  const packed = table.get(canonicalKey(pos));
+  if (packed === undefined) return null;
+  const value = (packed & 3) - 1;
+  const dtm = packed >> 2;
+  if (value === 0) return { outcome: "draw", dtm: null };
+  return { outcome: value === 1 ? "win" : "loss", dtm };
+}
+
+if (typeof module !== "undefined") {
+  module.exports = { parseSfen, toSfen, legalMoves, apply, moveToUsi, canonicalKey, inCheck };
+}
+
+// ---- UI ----
+if (typeof document !== "undefined") {
+  let current = parseSfen("k2/3/2K b SPsp");
+  const history = [];
+
+  const $ = (id) => document.getElementById(id);
+
+  function outcomeText(pos, result) {
+    if (!result) return "この局面はSSPP部分空間の外（歩2・銀2・玉2以外）";
+    if (result.outcome === "draw") return "引き分け（千日手）";
+    const winner = result.outcome === "win" ? pos.turn : 1 - pos.turn;
+    return `${winner === SENTE ? "先手" : "後手"}の勝ち（${result.dtm}手詰め）`;
+  }
+
+  function render() {
+    $("sfen").value = toSfen(current);
+    location.hash = encodeURIComponent(toSfen(current));
+    const board = $("board");
+    board.innerHTML = "";
+    current.board.forEach((c) => {
+      const div = document.createElement("div");
+      div.className = "square";
+      if (c) {
+        const span = document.createElement("span");
+        span.textContent = cellPromoted(c) ? PROMOTED_KANJI[cellKind(c)] : KANJI[cellKind(c)];
+        if (cellOwner(c) === GOTE) span.className = "gote";
+        if (cellPromoted(c)) span.classList.add("promoted");
+        div.appendChild(span);
+      }
+      board.appendChild(div);
+    });
+    const handText = (owner) => {
+      const parts = [];
+      for (let kind = 1; kind <= 7; kind++) {
+        const n = current.hands[owner][kind - 1];
+        if (n) parts.push(KANJI[kind] + (n > 1 ? n : ""));
+      }
+      return parts.join(" ") || "なし";
+    };
+    $("hands").textContent =
+      `後手の持ち駒: ${handText(GOTE)}　／　先手の持ち駒: ${handText(SENTE)}　／　${current.turn === SENTE ? "先手" : "後手"}番` +
+      (inCheck(current, current.turn) ? "（王手）" : "");
+    const result = lookup(current);
+    $("outcome").textContent = outcomeText(current, result);
+    const movesDiv = $("moves");
+    movesDiv.innerHTML = "";
+    for (const mv of legalMoves(current)) {
+      const next = apply(current, mv);
+      const nextResult = lookup(next);
+      const btn = document.createElement("button");
+      btn.textContent = `${moveToUsi(mv)} → ${outcomeText(next, nextResult)}`;
+      if (result && nextResult) {
+        const optimal =
+          (result.outcome === "win" && nextResult.outcome === "loss" && nextResult.dtm === result.dtm - 1) ||
+          (result.outcome === "loss" && nextResult.outcome === "win" && nextResult.dtm === result.dtm - 1) ||
+          (result.outcome === "draw" && nextResult.outcome === "draw");
+        if (optimal) btn.className = "optimal";
+      }
+      btn.onclick = () => { history.push(current); current = next; render(); };
+      movesDiv.appendChild(btn);
+    }
+    $("back").disabled = history.length === 0;
+  }
+
+  window.addEventListener("DOMContentLoaded", async () => {
+    $("status").textContent = "テーブルベース読み込み中…";
+    try {
+      const n = await loadTable();
+      $("status").textContent = `SSPP部分空間 ${n.toLocaleString()}局面（鏡像対称で正規化）を読み込み済み`;
+    } catch (e) {
+      $("status").textContent = "テーブルベースの読み込みに失敗: " + e.message;
+    }
+    if (location.hash.length > 1) {
+      try { current = parseSfen(decodeURIComponent(location.hash.slice(1))); } catch { /* keep default */ }
+    }
+    $("load").onclick = () => {
+      try {
+        history.push(current);
+        current = parseSfen($("sfen").value);
+        render();
+      } catch (e) {
+        $("outcome").textContent = "局面表記のエラー: " + e.message;
+      }
+    };
+    $("back").onclick = () => { if (history.length) { current = history.pop(); render(); } };
+    $("reset").onclick = () => { history.push(current); current = parseSfen("k2/3/2K b SPsp"); render(); };
+    render();
+  });
+}

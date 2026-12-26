@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3三将棋 strong solving（SSPP部分空間）</title>
+<style>
+  body { font-family: sans-serif; margin: 1rem; line-height: 1.5; }
+  #board { display: grid; grid-template-columns: repeat(3, 4rem); gap: 2px; margin: 1rem 0; }
+  .square { width: 4rem; height: 4rem; background: #f0d9a8; display: flex;
+            align-items: center; justify-content: center; font-size: 2rem; }
+  .gote { transform: rotate(180deg); display: inline-block; }
+  .promoted { color: #b00; }
+  #outcome { font-size: 1.3rem; font-weight: bold; margin: 0.5rem 0; }
+  #moves { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 1rem 0; }
+  #moves button { padding: 0.4rem 0.6rem; cursor: pointer; }
+  #moves button.optimal { outline: 3px solid #2a7; font-weight: bold; }
+  input#sfen { width: 22rem; font-family: monospace; }
+</style>
+</head>
+<body>
+<h1>3三将棋 strong solving</h1>
+<p>歩2枚・銀2枚・玉2枚（盤面＋持ち駒合計）の部分空間の全局面について、
+勝敗・詰みまでの手数・最適手を後退解析で求めた結果を表示する。
+合法手をクリックすると遷移先局面へ進む。緑枠が最適手。</p>
+<p id="status">読み込み中…</p>
+<div id="board"></div>
+<p id="hands"></p>
+<p id="outcome"></p>
+<div id="moves"></div>
+<p>
+  <input id="sfen" aria-label="SFEN">
+  <button id="load">局面を読み込む</button>
+  <button id="back">戻る</button>
+  <button id="reset">初期例に戻す</button>
+</p>
+<p>局面表記はSFENの3x3版：段を <code>/</code> で区切り、先手大文字・後手小文字、
+成り駒は <code>+</code>、次に手番 <code>b</code>/<code>w</code>、最後に持ち駒。
+例 <code>k2/3/2K b SPsp</code> は先手の27手詰め勝ち。</p>
+<script src="app.js"></script>
+</body>
+</html>

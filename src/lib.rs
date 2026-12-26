@@ -1025,6 +1025,26 @@ impl Solution {
         std::fs::File::create(path)?.write_all(&buf)
     }
 
+    /// Compact export for the web UI: sorted canonical keys, 11 bytes
+    /// key (little-endian, low 88 bits) + 1 packed byte
+    /// ((value + 1) | dtm << 2; dtm 63 means draw) per position.
+    pub fn save_compact(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut order: Vec<usize> = (0..self.keys.len()).collect();
+        order.sort_unstable_by_key(|&i| self.keys[i]);
+        let mut buf = Vec::with_capacity(16 + self.keys.len() * 12);
+        buf.extend_from_slice(b"SH33C001");
+        buf.extend_from_slice(&self.material);
+        buf.push(0);
+        buf.extend_from_slice(&(self.keys.len() as u64).to_le_bytes());
+        for &i in &order {
+            buf.extend_from_slice(&self.keys[i].to_le_bytes()[..11]);
+            let dtm = if self.value[i] == 0 { 63 } else { self.dtm[i] as u8 };
+            buf.push(((self.value[i] + 1) as u8) | (dtm << 2));
+        }
+        std::fs::File::create(path)?.write_all(&buf)
+    }
+
     pub fn load(path: &std::path::Path) -> std::io::Result<Solution> {
         let buf = std::fs::read(path)?;
         let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad tablebase");

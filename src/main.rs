@@ -76,6 +76,15 @@ fn main() {
             solution.save(std::path::Path::new(path)).expect("save tablebase");
             println!("saved {path}");
         }
+        Some("build-compact") => {
+            let material = material_from_str(args.get(2).expect("material")).expect("material");
+            let path = args.get(3).expect("compact path");
+            let solution = report(material);
+            solution
+                .save_compact(std::path::Path::new(path))
+                .expect("save compact");
+            println!("saved {path}");
+        }
         Some("probe") => {
             let solution =
                 Solution::load(std::path::Path::new(args.get(2).expect("tablebase path")))

@@ -95,6 +95,39 @@ fn main() {
                 solution.best_moves(&pos).iter().map(|m| m.to_usi()).collect();
             println!("best: {}", best.join(" "));
         }
+        Some("longest") => {
+            // Hardest positions: maximal DTM among wins (and losses).
+            let material = material_from_str(args.get(2).map(String::as_str).unwrap_or("SSPP"))
+                .expect("material");
+            let solution = report(material);
+            for (label, want) in [("win", 1i8), ("loss", -1i8)] {
+                let max_dtm = solution
+                    .value
+                    .iter()
+                    .zip(&solution.dtm)
+                    .filter(|(&v, _)| v == want)
+                    .map(|(_, &d)| d)
+                    .max()
+                    .unwrap_or(-1);
+                let examples: Vec<String> = solution
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| solution.value[*i] == want && solution.dtm[*i] == max_dtm)
+                    .take(5)
+                    .map(|(_, &k)| {
+                        let pos = Position::from_key(k);
+                        let best: Vec<String> =
+                            solution.best_moves(&pos).iter().map(|m| m.to_usi()).collect();
+                        format!("{} best {}", pos.to_sfen(), best.join(" "))
+                    })
+                    .collect();
+                println!("longest {label} DTM {max_dtm}:");
+                for e in examples {
+                    println!("  {e}");
+                }
+            }
+        }
         Some("all") => {
             let start = Instant::now();
             let materials = all_materials();

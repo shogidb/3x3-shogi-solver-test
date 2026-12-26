@@ -142,7 +142,13 @@ With silver + pawn in each hand and sente to move, **every** legal king
 placement (32 of them) is a sente win, in 1 to 27 plies
 (`cargo run --release -- san-san`).
 
-Tests (15) cover move generation, nifu, dead drops, forced promotion,
+Hardest positions (`longest` command): in `SSPP` the longest forced
+win is 49 plies, e.g. `1sK/2P/SPk w -` (gote to move, best `2a1b`) and
+`Kps/p2/kS1 b -` (sente to move, best `2c3b`). The longest loss
+(slowest mate against optimal defence) is 48 plies, e.g.
+`2K/2s/SPk b p`.
+
+Tests (16) cover move generation, nifu, dead drops, forced promotion,
 uchifuzume (illegal pawn-drop mate vs legal gold-drop mate), king
 safety, retrograde fixed-point consistency on a small signature,
 mirror symmetry, kings-only all-draw, and repetition adjudication

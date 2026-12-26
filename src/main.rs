@@ -1,0 +1,122 @@
+use shogi33_solver::*;
+use std::time::Instant;
+
+fn report(material: [u8; 7]) -> Solution {
+    let start = Instant::now();
+    let solution = solve(material);
+    let elapsed = start.elapsed();
+    let (win, loss, draw) = solution.counts();
+    println!(
+        "material {:<6} positions {:>9} edges {:>10} win {:>9} loss {:>9} draw {:>9} max_dtm {:>3} time {:.3}s",
+        material_to_str(material),
+        solution.len(),
+        solution.edges,
+        win,
+        loss,
+        draw,
+        solution.max_dtm(),
+        elapsed.as_secs_f64()
+    );
+    solution
+}
+
+fn outcome_str(outcome: Option<Outcome>, turn: u8) -> String {
+    match outcome {
+        Some(Outcome::Win(d)) => format!(
+            "{} wins in {} plies",
+            if turn == SENTE { "sente" } else { "gote" },
+            d
+        ),
+        Some(Outcome::Loss(d)) => format!(
+            "{} wins in {} plies",
+            if turn == SENTE { "gote" } else { "sente" },
+            d
+        ),
+        Some(Outcome::Draw) => "draw".to_string(),
+        None => "not in solved space".to_string(),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("query") => {
+            // Arbitrary position in, outcome and optimal moves out. The
+            // material signature is derived from the position itself.
+            let pos = Position::from_sfen(args.get(2).expect("position sfen")).expect("position");
+            if !is_legal_position(&pos) {
+                println!("{} -> illegal position", pos.to_sfen());
+                return;
+            }
+            let solution = report(pos.material());
+            println!("{} -> {}", pos.to_sfen(), outcome_str(solution.lookup(&pos), pos.turn));
+            for mv in legal_moves(&pos) {
+                let next = apply(&pos, mv);
+                println!("  {} -> {}", mv.to_usi(), outcome_str(solution.lookup(&next), next.turn));
+            }
+        }
+        Some("solve") => {
+            let material = material_from_str(args.get(2).map(String::as_str).unwrap_or("SSPP"))
+                .expect("material");
+            let solution = report(material);
+            if let Some(query) = args.get(3) {
+                let pos = Position::from_sfen(query).expect("position");
+                println!("{} -> {}", pos.to_sfen(), outcome_str(solution.lookup(&pos), pos.turn));
+                // Best moves.
+                for mv in legal_moves(&pos) {
+                    let next = apply(&pos, mv);
+                    println!("  {} -> {}", mv.to_usi(), outcome_str(solution.lookup(&next), next.turn));
+                }
+            }
+        }
+        Some("all") => {
+            let start = Instant::now();
+            let mut total_positions = 0usize;
+            let mut total_edges = 0usize;
+            for material in all_materials() {
+                let solution = report(material);
+                total_positions += solution.len();
+                total_edges += solution.edges;
+            }
+            println!(
+                "TOTAL materials {} positions {} edges {} time {:.3}s",
+                all_materials().len(),
+                total_positions,
+                total_edges,
+                start.elapsed().as_secs_f64()
+            );
+        }
+        Some("san-san") => {
+            // Original 3三将棋 shape: kings on board, silver + pawn in
+            // each hand. King placements vary by source, so report every
+            // king placement with sente to move.
+            let solution = report(material_from_str("SSPP").unwrap());
+            for sente_king in 0..9usize {
+                for gote_king in 0..9usize {
+                    if sente_king == gote_king {
+                        continue;
+                    }
+                    let mut pos = Position::empty(SENTE);
+                    pos.board[sente_king] = cell(KING, SENTE, false);
+                    pos.board[gote_king] = cell(KING, GOTE, false);
+                    pos.hands[0][(SILVER - 1) as usize] = 1;
+                    pos.hands[0][(PAWN - 1) as usize] = 1;
+                    pos.hands[1][(SILVER - 1) as usize] = 1;
+                    pos.hands[1][(PAWN - 1) as usize] = 1;
+                    if !is_legal_position(&pos) {
+                        continue;
+                    }
+                    println!("{} -> {}", pos.to_sfen(), outcome_str(solution.lookup(&pos), pos.turn));
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage:");
+            eprintln!("  shogi33-solver query <position sfen>   # arbitrary position");
+            eprintln!("  shogi33-solver solve <material e.g. SSPP> [position sfen]");
+            eprintln!("  shogi33-solver all        # solve all 161 material signatures");
+            eprintln!("  shogi33-solver san-san    # 3三将棋 king placements, S+P in hand");
+            std::process::exit(2);
+        }
+    }
+}

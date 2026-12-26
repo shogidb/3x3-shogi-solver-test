@@ -1,0 +1,1226 @@
+//! Strong solver for 3x3 shogi (9マス将棋 / 3三将棋) by retrograde analysis.
+//!
+//! Board: 3 files x 3 ranks. Square index = rank * 3 + file, where rank 0 is
+//! gote's home rank (一段目) and rank 2 is sente's home rank (三段目).
+//! File 0 is the leftmost file seen from sente (三筋), file 2 is 一筋.
+//! Sente moves towards rank 0, gote towards rank 2.
+//!
+//! Strong solving means determining the outcome (win / loss / draw) and
+//! the optimal moves, with distance to mate, for *every* position. The
+//! final goal here is every position of 3x3 shogi with standard shogi
+//! pieces: arbitrary piece counts and placements, hands included. There
+//! is no distinguished initial position.
+//!
+//! Implementation is staged by material signature (the multiset of
+//! non-king base kinds on board plus in hands). Captures and promotions
+//! preserve the signature, so each signature's state space is closed
+//! under the move rules and can be solved exactly by retrograde
+//! analysis. Solving signature by signature, from small piece counts
+//! upward, is an implementation stage towards the full space, not a
+//! redefinition of strong solving. The full space is large: each square
+//! has 29 possibilities (empty, or 14 piece forms x 2 owners), so the
+//! board alone has 29^9 \u2248 1.45e13 configurations before hands.
+
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
+
+pub const SENTE: u8 = 0;
+pub const GOTE: u8 = 1;
+
+pub const KING: u8 = 0;
+pub const ROOK: u8 = 1;
+pub const BISHOP: u8 = 2;
+pub const GOLD: u8 = 3;
+pub const SILVER: u8 = 4;
+pub const KNIGHT: u8 = 5;
+pub const LANCE: u8 = 6;
+pub const PAWN: u8 = 7;
+
+pub const KIND_LETTERS: [char; 8] = ['K', 'R', 'B', 'G', 'S', 'N', 'L', 'P'];
+
+/// Board cell encoding: 0 = empty, otherwise
+/// 1 + ((kind * 2 + owner) * 2 + promoted). Fits in 6 bits (max 32).
+pub fn cell(kind: u8, owner: u8, promoted: bool) -> u8 {
+    1 + ((kind * 2 + owner) * 2 + promoted as u8)
+}
+pub fn cell_kind(c: u8) -> u8 {
+    (c - 1) / 4
+}
+pub fn cell_owner(c: u8) -> u8 {
+    ((c - 1) / 2) % 2
+}
+pub fn cell_promoted(c: u8) -> bool {
+    (c - 1) % 2 == 1
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Position {
+    pub board: [u8; 9],
+    /// hands[owner][kind - 1] for kind in ROOK..=PAWN.
+    pub hands: [[u8; 7]; 2],
+    pub turn: u8,
+}
+
+impl Position {
+    pub fn empty(turn: u8) -> Self {
+        Position { board: [0; 9], hands: [[0; 7]; 2], turn }
+    }
+
+    /// Pack into a u128 key: board 9*6 bits, hands 14*2 bits, turn 1 bit.
+    pub fn key(&self) -> u128 {
+        let mut k: u128 = 0;
+        for (i, &c) in self.board.iter().enumerate() {
+            k |= (c as u128) << (i * 6);
+        }
+        let mut shift = 54;
+        for owner in 0..2 {
+            for kind in 0..7 {
+                k |= (self.hands[owner][kind] as u128) << shift;
+                shift += 2;
+            }
+        }
+        if self.turn == GOTE {
+            k |= 1u128 << shift;
+        }
+        k
+    }
+
+    pub fn from_key(k: u128) -> Self {
+        let mut board = [0u8; 9];
+        for i in 0..9 {
+            board[i] = ((k >> (i * 6)) & 0x3f) as u8;
+        }
+        let mut hands = [[0u8; 7]; 2];
+        let mut shift = 54;
+        for owner in 0..2 {
+            for kind in 0..7 {
+                hands[owner][kind] = ((k >> shift) & 0x3) as u8;
+                shift += 2;
+            }
+        }
+        let turn = if (k >> shift) & 1 == 1 { GOTE } else { SENTE };
+        Position { board, hands, turn }
+    }
+
+    /// Occupancy bitboard (9 bits in a u16) of one owner's pieces.
+    pub fn occupancy(&self, owner: u8) -> u16 {
+        let mut bb = 0u16;
+        for (sq, &c) in self.board.iter().enumerate() {
+            if c != 0 && cell_owner(c) == owner {
+                bb |= 1 << sq;
+            }
+        }
+        bb
+    }
+
+    pub fn king_square(&self, owner: u8) -> Option<usize> {
+        self.board
+            .iter()
+            .position(|&c| c != 0 && cell_kind(c) == KING && cell_owner(c) == owner)
+    }
+
+    /// Material signature: total count per non-king base kind, board + hands.
+    pub fn material(&self) -> [u8; 7] {
+        let mut m = [0u8; 7];
+        for &c in self.board.iter() {
+            if c != 0 && cell_kind(c) != KING {
+                m[(cell_kind(c) - 1) as usize] += 1;
+            }
+        }
+        for owner in 0..2 {
+            for kind in 0..7 {
+                m[kind] += self.hands[owner][kind];
+            }
+        }
+        m
+    }
+
+    pub fn to_sfen(&self) -> String {
+        let mut out = String::new();
+        for rank in 0..3 {
+            let mut empty = 0;
+            for file in 0..3 {
+                let c = self.board[rank * 3 + file];
+                if c == 0 {
+                    empty += 1;
+                    continue;
+                }
+                if empty > 0 {
+                    out.push_str(&empty.to_string());
+                    empty = 0;
+                }
+                if cell_promoted(c) {
+                    out.push('+');
+                }
+                let letter = KIND_LETTERS[cell_kind(c) as usize];
+                if cell_owner(c) == SENTE {
+                    out.push(letter);
+                } else {
+                    out.push(letter.to_ascii_lowercase());
+                }
+            }
+            if empty > 0 {
+                out.push_str(&empty.to_string());
+            }
+            if rank < 2 {
+                out.push('/');
+            }
+        }
+        out.push(' ');
+        out.push(if self.turn == SENTE { 'b' } else { 'w' });
+        out.push(' ');
+        let mut hand_str = String::new();
+        for owner in [SENTE, GOTE] {
+            for kind in 1..=7u8 {
+                let n = self.hands[owner as usize][(kind - 1) as usize];
+                if n > 0 {
+                    if n > 1 {
+                        hand_str.push_str(&n.to_string());
+                    }
+                    let letter = KIND_LETTERS[kind as usize];
+                    hand_str.push(if owner == SENTE {
+                        letter
+                    } else {
+                        letter.to_ascii_lowercase()
+                    });
+                }
+            }
+        }
+        out.push_str(if hand_str.is_empty() { "-" } else { &hand_str });
+        out
+    }
+
+    /// Parse the SFEN-like notation produced by `to_sfen`.
+    pub fn from_sfen(s: &str) -> Result<Position, String> {
+        let parts: Vec<&str> = s.split_whitespace().collect();
+        if parts.len() != 3 {
+            return Err(format!("expected '<board> <b|w> <hands>', got {s:?}"));
+        }
+        let mut pos = Position::empty(SENTE);
+        let ranks: Vec<&str> = parts[0].split('/').collect();
+        if ranks.len() != 3 {
+            return Err("board must have 3 ranks".into());
+        }
+        for (rank, row) in ranks.iter().enumerate() {
+            let mut file = 0usize;
+            let mut chars = row.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch.is_ascii_digit() {
+                    file += ch.to_digit(10).unwrap() as usize;
+                    continue;
+                }
+                let promoted = if ch == '+' {
+                    true
+                } else {
+                    false
+                };
+                let letter = if promoted {
+                    chars.next().ok_or("dangling '+'")?
+                } else {
+                    ch
+                };
+                let owner = if letter.is_ascii_uppercase() { SENTE } else { GOTE };
+                let kind = KIND_LETTERS
+                    .iter()
+                    .position(|&l| l == letter.to_ascii_uppercase())
+                    .ok_or_else(|| format!("unknown piece {letter}"))? as u8;
+                if file >= 3 {
+                    return Err("rank overflow".into());
+                }
+                pos.board[rank * 3 + file] = cell(kind, owner, promoted);
+                file += 1;
+            }
+            if file != 3 {
+                return Err(format!("rank {rank} has {file} squares"));
+            }
+        }
+        pos.turn = match parts[1] {
+            "b" => SENTE,
+            "w" => GOTE,
+            other => return Err(format!("unknown turn {other}")),
+        };
+        if parts[2] != "-" {
+            let mut chars = parts[2].chars().peekable();
+            let mut count = 1u8;
+            while let Some(ch) = chars.next() {
+                if ch.is_ascii_digit() {
+                    count = ch.to_digit(10).unwrap() as u8;
+                    continue;
+                }
+                let owner = if ch.is_ascii_uppercase() { SENTE } else { GOTE };
+                let kind = KIND_LETTERS
+                    .iter()
+                    .position(|&l| l == ch.to_ascii_uppercase())
+                    .ok_or_else(|| format!("unknown hand piece {ch}"))? as u8;
+                if kind == KING {
+                    return Err("king in hand".into());
+                }
+                pos.hands[owner as usize][(kind - 1) as usize] += count;
+                count = 1;
+            }
+        }
+        Ok(pos)
+    }
+}
+
+fn file_of(sq: usize) -> i32 {
+    (sq % 3) as i32
+}
+fn rank_of(sq: usize) -> i32 {
+    (sq / 3) as i32
+}
+fn on_board(file: i32, rank: i32) -> bool {
+    (0..3).contains(&file) && (0..3).contains(&rank)
+}
+
+/// Step offsets (df, dr) from sente's perspective; dr is negated for gote.
+/// Forward for sente is dr = -1.
+fn step_offsets(kind: u8, promoted: bool) -> &'static [(i32, i32)] {
+    const KING_STEPS: &[(i32, i32)] = &[
+        (-1, -1), (0, -1), (1, -1),
+        (-1, 0),           (1, 0),
+        (-1, 1),  (0, 1),  (1, 1),
+    ];
+    const GOLD_STEPS: &[(i32, i32)] = &[
+        (-1, -1), (0, -1), (1, -1),
+        (-1, 0),           (1, 0),
+                  (0, 1),
+    ];
+    const SILVER_STEPS: &[(i32, i32)] = &[(-1, -1), (0, -1), (1, -1), (-1, 1), (1, 1)];
+    const KNIGHT_STEPS: &[(i32, i32)] = &[(-1, -2), (1, -2)];
+    const PAWN_STEPS: &[(i32, i32)] = &[(0, -1)];
+    const DIAG_STEPS: &[(i32, i32)] = &[(-1, -1), (1, -1), (-1, 1), (1, 1)];
+    const ORTH_STEPS: &[(i32, i32)] = &[(0, -1), (0, 1), (-1, 0), (1, 0)];
+    const NONE: &[(i32, i32)] = &[];
+    match (kind, promoted) {
+        (KING, _) => KING_STEPS,
+        (GOLD, _) => GOLD_STEPS,
+        (SILVER, false) => SILVER_STEPS,
+        (KNIGHT, false) => KNIGHT_STEPS,
+        (PAWN, false) => PAWN_STEPS,
+        (ROOK, true) => DIAG_STEPS,
+        (BISHOP, true) => ORTH_STEPS,
+        (SILVER | KNIGHT | LANCE | PAWN, true) => GOLD_STEPS,
+        _ => NONE,
+    }
+}
+
+/// Sliding directions (df, dr) from sente's perspective.
+fn slide_dirs(kind: u8, _promoted: bool) -> &'static [(i32, i32)] {
+    const ORTH: &[(i32, i32)] = &[(0, -1), (0, 1), (-1, 0), (1, 0)];
+    const DIAG: &[(i32, i32)] = &[(-1, -1), (1, -1), (-1, 1), (1, 1)];
+    const FORWARD: &[(i32, i32)] = &[(0, -1)];
+    const NONE: &[(i32, i32)] = &[];
+    match kind {
+        ROOK => ORTH,
+        BISHOP => DIAG,
+        LANCE => {
+            if _promoted {
+                NONE
+            } else {
+                FORWARD
+            }
+        }
+        _ => NONE,
+    }
+}
+
+/// Bitboard of squares attacked by the piece on `sq`, given total occupancy.
+pub fn attack_mask(pos: &Position, sq: usize) -> u16 {
+    let c = pos.board[sq];
+    if c == 0 {
+        return 0;
+    }
+    let kind = cell_kind(c);
+    let owner = cell_owner(c);
+    let promoted = cell_promoted(c);
+    let sign = if owner == SENTE { 1 } else { -1 };
+    let (f, r) = (file_of(sq), rank_of(sq));
+    let occupancy = pos.occupancy(SENTE) | pos.occupancy(GOTE);
+    let mut mask = 0u16;
+    for &(df, dr) in step_offsets(kind, promoted) {
+        let (nf, nr) = (f + df, r + dr * sign);
+        if on_board(nf, nr) {
+            mask |= 1 << (nr * 3 + nf);
+        }
+    }
+    for &(df, dr) in slide_dirs(kind, promoted) {
+        let (mut nf, mut nr) = (f + df, r + dr * sign);
+        while on_board(nf, nr) {
+            let target = (nr * 3 + nf) as usize;
+            mask |= 1 << target;
+            if occupancy & (1 << target) != 0 {
+                break;
+            }
+            nf += df;
+            nr += dr * sign;
+        }
+    }
+    mask
+}
+
+/// All squares attacked by `owner` (bitboard).
+pub fn attacked_by(pos: &Position, owner: u8) -> u16 {
+    let mut mask = 0u16;
+    let mut bb = pos.occupancy(owner);
+    while bb != 0 {
+        let sq = bb.trailing_zeros() as usize;
+        bb &= bb - 1;
+        mask |= attack_mask(pos, sq);
+    }
+    mask
+}
+
+pub fn in_check(pos: &Position, owner: u8) -> bool {
+    match pos.king_square(owner) {
+        Some(ksq) => attacked_by(pos, 1 - owner) & (1 << ksq) != 0,
+        None => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Move {
+    /// None for a drop.
+    pub from: Option<usize>,
+    pub to: usize,
+    pub kind: u8,
+    pub promote: bool,
+}
+
+impl Move {
+    pub fn is_drop(&self) -> bool {
+        self.from.is_none()
+    }
+    pub fn to_usi(&self) -> String {
+        let square = |sq: usize| format!("{}{}", 3 - file_of(sq), (b'a' + rank_of(sq) as u8) as char);
+        match self.from {
+            Some(from) => format!(
+                "{}{}{}",
+                square(from),
+                square(self.to),
+                if self.promote { "+" } else { "" }
+            ),
+            None => format!("{}*{}", KIND_LETTERS[self.kind as usize], square(self.to)),
+        }
+    }
+}
+
+fn promotable(kind: u8) -> bool {
+    matches!(kind, ROOK | BISHOP | SILVER | KNIGHT | LANCE | PAWN)
+}
+
+fn in_promotion_zone(owner: u8, sq: usize) -> bool {
+    // Enemy home rank only: rank 0 for sente, rank 2 for gote.
+    rank_of(sq) == if owner == SENTE { 0 } else { 2 }
+}
+
+/// A piece that could never move again if left unpromoted on `sq`
+/// (行き所のない駒): pawn/lance on the last rank, knight on the last two.
+fn is_dead_square(kind: u8, owner: u8, sq: usize) -> bool {
+    let r = rank_of(sq);
+    match kind {
+        PAWN | LANCE => r == if owner == SENTE { 0 } else { 2 },
+        KNIGHT => {
+            if owner == SENTE {
+                r <= 1
+            } else {
+                r >= 1
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn apply(pos: &Position, mv: Move) -> Position {
+    let mut next = *pos;
+    let mover = pos.turn;
+    match mv.from {
+        Some(from) => {
+            let c = next.board[from];
+            next.board[from] = 0;
+            let captured = next.board[mv.to];
+            if captured != 0 {
+                let ck = cell_kind(captured);
+                debug_assert!(ck != KING);
+                next.hands[mover as usize][(ck - 1) as usize] += 1;
+            }
+            next.board[mv.to] = cell(
+                cell_kind(c),
+                mover,
+                cell_promoted(c) || mv.promote,
+            );
+        }
+        None => {
+            next.hands[mover as usize][(mv.kind - 1) as usize] -= 1;
+            next.board[mv.to] = cell(mv.kind, mover, false);
+        }
+    }
+    next.turn = 1 - mover;
+    next
+}
+
+/// Legal moves for the side to move.
+///
+/// Rules enforced: king safety (王手放置禁止), nifu (二歩), dead-piece
+/// drops and non-promotions (行き所のない駒), forced promotion, and
+/// uchifuzume (打ち歩詰め: a pawn drop that checkmates is illegal).
+/// `uchifuzume_depth` bounds the recursion used to test whether the
+/// opponent has any legal evasion after a checking pawn drop; pawn drops
+/// strictly consume hand pawns along the recursion's checking line, and the
+/// depth cap only guards pathological capture-and-redrop cycles.
+pub fn legal_moves(pos: &Position) -> Vec<Move> {
+    legal_moves_inner(pos, 0)
+}
+
+fn legal_moves_inner(pos: &Position, uchifuzume_depth: u32) -> Vec<Move> {
+    let mover = pos.turn;
+    let own = pos.occupancy(mover);
+    let enemy = pos.occupancy(1 - mover);
+    let mut moves = Vec::with_capacity(32);
+
+    // Board moves.
+    let mut bb = own;
+    while bb != 0 {
+        let from = bb.trailing_zeros() as usize;
+        bb &= bb - 1;
+        let c = pos.board[from];
+        let kind = cell_kind(c);
+        let promoted = cell_promoted(c);
+        let mut targets = attack_mask(pos, from) & !own;
+        // The enemy king is never captured; checkmate ends the game first.
+        if let Some(eksq) = pos.king_square(1 - mover) {
+            targets &= !(1 << eksq);
+        }
+        while targets != 0 {
+            let to = targets.trailing_zeros() as usize;
+            targets &= targets - 1;
+            let can_promote = promotable(kind)
+                && !promoted
+                && (in_promotion_zone(mover, from) || in_promotion_zone(mover, to));
+            let must_promote =
+                promotable(kind) && !promoted && is_dead_square(kind, mover, to);
+            if must_promote {
+                moves.push(Move { from: Some(from), to, kind, promote: true });
+            } else {
+                moves.push(Move { from: Some(from), to, kind, promote: false });
+                if can_promote {
+                    moves.push(Move { from: Some(from), to, kind, promote: true });
+                }
+            }
+        }
+    }
+
+    // Drops.
+    let occupied = own | enemy;
+    for kind in ROOK..=PAWN {
+        if pos.hands[mover as usize][(kind - 1) as usize] == 0 {
+            continue;
+        }
+        for to in 0..9usize {
+            if occupied & (1 << to) != 0 {
+                continue;
+            }
+            if is_dead_square(kind, mover, to) {
+                continue;
+            }
+            if kind == PAWN {
+                // Nifu: an unpromoted own pawn already on this file.
+                let file = file_of(to);
+                let nifu = (0..3).any(|rank| {
+                    let c = pos.board[rank * 3 + file as usize];
+                    c != 0
+                        && cell_kind(c) == PAWN
+                        && cell_owner(c) == mover
+                        && !cell_promoted(c)
+                });
+                if nifu {
+                    continue;
+                }
+            }
+            moves.push(Move { from: None, to, kind, promote: false });
+        }
+    }
+
+    // King safety, then uchifuzume.
+    moves.retain(|&mv| {
+        let next = apply(pos, mv);
+        if in_check(&next, mover) {
+            return false;
+        }
+        if mv.is_drop() && mv.kind == PAWN && uchifuzume_depth < 8 {
+            // Illegal only if it is checkmate: opponent in check with no
+            // legal evasion. A pawn drop giving check that the opponent
+            // can answer (capture, block is impossible adjacent, move the
+            // king, capture with another piece, interpose) is legal.
+            if in_check(&next, next.turn)
+                && legal_moves_inner(&next, uchifuzume_depth + 1).is_empty()
+            {
+                return false;
+            }
+        }
+        true
+    });
+    moves
+}
+
+/// Static legality of a position (reachability conditions used by the
+/// enumerator): both kings present, the side not to move is not in check
+/// (the previous move cannot have left the mover's opponent... precisely,
+/// a move may not end with the mover's own king in check, so in any
+/// reachable position the king of the player who just moved — the side
+/// not to move — is not under attack), no nifu, no dead pieces.
+pub fn is_legal_position(pos: &Position) -> bool {
+    if pos.king_square(SENTE).is_none() || pos.king_square(GOTE).is_none() {
+        return false;
+    }
+    if in_check(pos, 1 - pos.turn) {
+        return false;
+    }
+    for owner in [SENTE, GOTE] {
+        for file in 0..3 {
+            let pawns = (0..3)
+                .filter(|&rank| {
+                    let c = pos.board[rank * 3 + file];
+                    c != 0
+                        && cell_kind(c) == PAWN
+                        && cell_owner(c) == owner
+                        && !cell_promoted(c)
+                })
+                .count();
+            if pawns > 1 {
+                return false;
+            }
+        }
+    }
+    for (sq, &c) in pos.board.iter().enumerate() {
+        if c != 0 && !cell_promoted(c) && is_dead_square(cell_kind(c), cell_owner(c), sq) {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Retrograde analysis
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct SimpleHasher(u64);
+impl Hasher for SimpleHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.0 ^= self.0 >> 29;
+        }
+    }
+    fn write_u128(&mut self, n: u128) {
+        let mut x = (n as u64) ^ ((n >> 64) as u64);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        self.0 = x;
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+type KeyMap = HashMap<u128, u32, BuildHasherDefault<SimpleHasher>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Outcome {
+    /// Side to move wins; value is DTM in plies.
+    Win(i32),
+    /// Side to move loses; value is DTM in plies.
+    Loss(i32),
+    /// Draw under optimal play (repetition / sennichite territory).
+    Draw,
+}
+
+pub struct Solution {
+    pub material: [u8; 7],
+    pub keys: Vec<u128>,
+    index: KeyMap,
+    /// 1 = win for side to move, -1 = loss, 0 = draw.
+    pub value: Vec<i8>,
+    /// Distance to mate in plies; -1 for draws.
+    pub dtm: Vec<i32>,
+    pub edges: usize,
+}
+
+impl Solution {
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+    pub fn lookup(&self, pos: &Position) -> Option<Outcome> {
+        let &idx = self.index.get(&pos.key())?;
+        Some(match self.value[idx as usize] {
+            1 => Outcome::Win(self.dtm[idx as usize]),
+            -1 => Outcome::Loss(self.dtm[idx as usize]),
+            _ => Outcome::Draw,
+        })
+    }
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let mut win = 0;
+        let mut loss = 0;
+        let mut draw = 0;
+        for &v in &self.value {
+            match v {
+                1 => win += 1,
+                -1 => loss += 1,
+                _ => draw += 1,
+            }
+        }
+        (win, loss, draw)
+    }
+    pub fn max_dtm(&self) -> i32 {
+        self.dtm.iter().copied().max().unwrap_or(-1)
+    }
+}
+
+/// Enumerate every legal position with the given material signature.
+fn enumerate_positions(material: [u8; 7]) -> Vec<u128> {
+    let total: u32 = material.iter().map(|&n| n as u32).sum();
+    let mut keys = Vec::new();
+    let mut board = [0u8; 9];
+    let mut board_counts = [0u8; 7];
+    enumerate_square(
+        0,
+        &mut board,
+        &mut board_counts,
+        [false; 2],
+        0,
+        total,
+        material,
+        &mut keys,
+    );
+    keys
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enumerate_square(
+    sq: usize,
+    board: &mut [u8; 9],
+    board_counts: &mut [u8; 7],
+    kings: [bool; 2],
+    board_pieces: u32,
+    total: u32,
+    material: [u8; 7],
+    keys: &mut Vec<u128>,
+) {
+    if sq == 9 {
+        if !(kings[0] && kings[1]) {
+            return;
+        }
+        // Distribute the remaining material between the two hands.
+        let remaining: [u8; 7] = std::array::from_fn(|i| material[i] - board_counts[i]);
+        distribute_hands(board, remaining, 0, [[0; 7]; 2], keys);
+        return;
+    }
+    let squares_left = 9 - sq;
+    let kings_left = (!kings[0]) as usize + (!kings[1]) as usize;
+    if squares_left < kings_left {
+        return;
+    }
+    // Empty.
+    board[sq] = 0;
+    enumerate_square(sq + 1, board, board_counts, kings, board_pieces, total, material, keys);
+    // Kings.
+    for owner in [SENTE, GOTE] {
+        if !kings[owner as usize] {
+            board[sq] = cell(KING, owner, false);
+            let mut k = kings;
+            k[owner as usize] = true;
+            enumerate_square(sq + 1, board, board_counts, k, board_pieces, total, material, keys);
+        }
+    }
+    // Other pieces.
+    if board_pieces < total {
+        for kind in ROOK..=PAWN {
+            if board_counts[(kind - 1) as usize] >= material[(kind - 1) as usize] {
+                continue;
+            }
+            for owner in [SENTE, GOTE] {
+                for promoted in [false, true] {
+                    if promoted && !promotable(kind) {
+                        continue;
+                    }
+                    if !promoted && is_dead_square(kind, owner, sq) {
+                        continue;
+                    }
+                    board[sq] = cell(kind, owner, promoted);
+                    board_counts[(kind - 1) as usize] += 1;
+                    enumerate_square(
+                        sq + 1,
+                        board,
+                        board_counts,
+                        kings,
+                        board_pieces + 1,
+                        total,
+                        material,
+                        keys,
+                    );
+                    board_counts[(kind - 1) as usize] -= 1;
+                }
+            }
+        }
+    }
+    board[sq] = 0;
+}
+
+fn distribute_hands(
+    board: &[u8; 9],
+    remaining: [u8; 7],
+    kind_idx: usize,
+    hands: [[u8; 7]; 2],
+    keys: &mut Vec<u128>,
+) {
+    if kind_idx == 7 {
+        for turn in [SENTE, GOTE] {
+            let pos = Position { board: *board, hands, turn };
+            if is_legal_position(&pos) {
+                keys.push(pos.key());
+            }
+        }
+        return;
+    }
+    let r = remaining[kind_idx];
+    for sente_hand in 0..=r {
+        let mut h = hands;
+        h[0][kind_idx] = sente_hand;
+        h[1][kind_idx] = r - sente_hand;
+        distribute_hands(board, remaining, kind_idx + 1, h, keys);
+    }
+}
+
+/// Solve one material signature exactly by retrograde analysis.
+///
+/// Terminal positions (side to move has no legal move, whether checkmated
+/// or stalemated — in shogi having no move loses) are losses with DTM 0.
+/// Positions not resolved by propagation are draws: neither side can force
+/// mate, and optimal play cycles forever, which in an actual game ends by
+/// sennichite (fourfold repetition). Continuous-check repetition is a loss
+/// for the checking side in a real game; that is a property of the game
+/// history, not of a single position, so it is adjudicated separately by
+/// `adjudicate_repetition`. A player who can only avoid losing by checking
+/// forever therefore does not gain a draw in a real game even though the
+/// position is a graph-theoretic draw; see README.
+pub fn solve(material: [u8; 7]) -> Solution {
+    let keys = enumerate_positions(material);
+    let n = keys.len();
+    let mut index: KeyMap = HashMap::default();
+    index.reserve(n * 2);
+    for (i, &k) in keys.iter().enumerate() {
+        index.insert(k, i as u32);
+    }
+
+    // Forward edges, then reverse CSR.
+    let mut out_degree = vec![0u32; n];
+    let mut edges: Vec<u32> = Vec::new();
+    let mut edge_offsets = vec![0u32; n + 1];
+    for (i, &k) in keys.iter().enumerate() {
+        let pos = Position::from_key(k);
+        let mut seen: Vec<u32> = Vec::new();
+        for mv in legal_moves(&pos) {
+            let next = apply(&pos, mv);
+            if let Some(&j) = index.get(&next.key()) {
+                if !seen.contains(&j) {
+                    seen.push(j);
+                }
+            }
+        }
+        out_degree[i] = seen.len() as u32;
+        edges.extend_from_slice(&seen);
+        edge_offsets[i + 1] = edges.len() as u32;
+    }
+    let total_edges = edges.len();
+
+    let mut reverse_offsets = vec![0u32; n + 1];
+    for &j in &edges {
+        reverse_offsets[j as usize + 1] += 1;
+    }
+    for i in 0..n {
+        reverse_offsets[i + 1] += reverse_offsets[i];
+    }
+    let mut reverse_edges = vec![0u32; total_edges];
+    let mut cursor = reverse_offsets[..n].to_vec();
+    for i in 0..n {
+        for &j in &edges[edge_offsets[i] as usize..edge_offsets[i + 1] as usize] {
+            reverse_edges[cursor[j as usize] as usize] = i as u32;
+            cursor[j as usize] += 1;
+        }
+    }
+    drop(edges);
+    drop(edge_offsets);
+
+    let mut value = vec![0i8; n];
+    let mut dtm = vec![-1i32; n];
+    let mut remaining = out_degree;
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    for i in 0..n {
+        if remaining[i] == 0 {
+            value[i] = -1;
+            dtm[i] = 0;
+            queue.push_back(i as u32);
+        }
+    }
+    while let Some(j) = queue.pop_front() {
+        let j = j as usize;
+        for &pi in &reverse_edges[reverse_offsets[j] as usize..reverse_offsets[j + 1] as usize] {
+            let p = pi as usize;
+            if value[p] != 0 {
+                continue;
+            }
+            if value[j] == -1 {
+                value[p] = 1;
+                dtm[p] = dtm[j] + 1;
+                queue.push_back(pi);
+            } else {
+                remaining[p] -= 1;
+                if remaining[p] == 0 {
+                    value[p] = -1;
+                    dtm[p] = dtm[j] + 1;
+                    queue.push_back(pi);
+                }
+            }
+        }
+    }
+
+    Solution { material, keys, index, value, dtm, edges: total_edges }
+}
+
+/// All material signatures with `total` non-king pieces and at most
+/// `max_per_kind` of a kind. Arbitrary positions may use any counts;
+/// these enumerations are stages towards the full space.
+pub fn materials_of_size(total: u8, max_per_kind: u8) -> Vec<[u8; 7]> {
+    let mut out = Vec::new();
+    fn rec(idx: usize, left: u8, max: u8, cur: &mut [u8; 7], out: &mut Vec<[u8; 7]>) {
+        if idx == 7 {
+            if left == 0 {
+                out.push(*cur);
+            }
+            return;
+        }
+        for take in 0..=left.min(max) {
+            cur[idx] = take;
+            rec(idx + 1, left - take, max, cur, out);
+        }
+        cur[idx] = 0;
+    }
+    rec(0, total, max_per_kind, &mut [0; 7], &mut out);
+    out
+}
+
+/// All material signatures of four non-king pieces with at most two of a
+/// kind (161 signatures).
+pub fn all_materials() -> Vec<[u8; 7]> {
+    materials_of_size(4, 2)
+}
+
+pub fn material_from_str(s: &str) -> Result<[u8; 7], String> {
+    let mut material = [0u8; 7];
+    for ch in s.chars() {
+        let kind = KIND_LETTERS
+            .iter()
+            .position(|&l| l == ch.to_ascii_uppercase())
+            .ok_or_else(|| format!("unknown piece letter {ch}"))? as u8;
+        if kind == KING {
+            return Err("material must not contain kings".into());
+        }
+        material[(kind - 1) as usize] += 1;
+    }
+    Ok(material)
+}
+
+pub fn material_to_str(material: [u8; 7]) -> String {
+    let mut s = String::new();
+    for kind in ROOK..=PAWN {
+        for _ in 0..material[(kind - 1) as usize] {
+            s.push(KIND_LETTERS[kind as usize]);
+        }
+    }
+    s
+}
+
+/// Adjudicate repetition in an actual game history.
+///
+/// `history` holds (position key, mover who produced the next position,
+/// whether that move gave check) for each ply, plus the final position is
+/// checked against earlier occurrences. When the same position (board,
+/// hands, turn — all inside the key) occurs for the fourth time it is
+/// sennichite: a draw, unless one player's moves in the cycle were all
+/// checks (連続王手の千日手), in which case that player loses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Repetition {
+    None,
+    Draw,
+    /// The named player loses by continuous check.
+    ContinuousCheckLoss(u8),
+}
+
+pub fn adjudicate_repetition(history: &[(u128, u8, bool)]) -> Repetition {
+    // history[i] = (position before ply i, mover of ply i, ply i gave check).
+    // The position after the last ply is not included; callers append a
+    // sentinel entry with the final position when checking a finished game.
+    if history.is_empty() {
+        return Repetition::None;
+    }
+    let last_key = history[history.len() - 1].0;
+    let occurrences: Vec<usize> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, &(k, _, _))| k == last_key)
+        .map(|(i, _)| i)
+        .collect();
+    if occurrences.len() < 4 {
+        return Repetition::None;
+    }
+    // Moves between the first and fourth occurrence form the cycle.
+    let start = occurrences[occurrences.len() - 4];
+    let end = occurrences[occurrences.len() - 1];
+    for player in [SENTE, GOTE] {
+        let mut moves = 0;
+        let mut all_checks = true;
+        for &(_, mover, gave_check) in &history[start..end] {
+            if mover == player {
+                moves += 1;
+                if !gave_check {
+                    all_checks = false;
+                }
+            }
+        }
+        if moves > 0 && all_checks {
+            return Repetition::ContinuousCheckLoss(player);
+        }
+    }
+    Repetition::Draw
+}
+
+/// Mirror a position left-right (file f -> 2 - f). Outcome must be equal.
+pub fn mirror(pos: &Position) -> Position {
+    let mut board = [0u8; 9];
+    for rank in 0..3 {
+        for file in 0..3 {
+            board[rank * 3 + (2 - file)] = pos.board[rank * 3 + file];
+        }
+    }
+    Position { board, hands: pos.hands, turn: pos.turn }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pos(s: &str) -> Position {
+        Position::from_sfen(s).unwrap()
+    }
+
+    #[test]
+    fn sfen_round_trip() {
+        for s in ["k2/3/2K b SPsp", "1k1/1P1/1K1 w -", "+r1k/3/K2 b 2P"] {
+            assert_eq!(pos(s).to_sfen(), s);
+        }
+    }
+
+    #[test]
+    fn key_round_trip() {
+        let p = pos("k1s/1P1/S1K w Gg");
+        assert_eq!(Position::from_key(p.key()), p);
+    }
+
+    #[test]
+    fn king_only_moves() {
+        // Sente king center, gote king corner: sente king has 8 targets but
+        // may not move adjacent to the gote king (a1 area squares b2? files:
+        // gote king at file0 rank0 attacks (0,1),(1,0),(1,1)).
+        let p = pos("k2/1K1/3 b -");
+        let moves = legal_moves(&p);
+        // King targets: all except (0,0) occupied by enemy king and
+        // (1,0),(0,1),(1,1) attacked by gote king -> 5 remain.
+        assert_eq!(moves.len(), 5);
+    }
+
+    #[test]
+    fn nifu_and_dead_drops_are_illegal() {
+        // Sente pawn on file1 (center), sente to move with pawn in hand.
+        let p = pos("k2/1P1/2K b P");
+        let moves = legal_moves(&p);
+        assert!(moves.iter().all(|m| !(m.is_drop() && m.kind == PAWN && file_of(m.to) == 1)));
+        // Pawn drop on rank 0 is a dead piece.
+        assert!(moves.iter().all(|m| !(m.is_drop() && rank_of(m.to) == 0)));
+    }
+
+    #[test]
+    fn knight_drop_only_on_home_rank() {
+        let p = pos("k2/3/2K b N");
+        let moves = legal_moves(&p);
+        let drops: Vec<_> = moves.iter().filter(|m| m.is_drop()).collect();
+        assert!(drops.iter().all(|m| rank_of(m.to) == 2));
+        assert_eq!(drops.len(), 2); // rank2 files 0,1 (file2 has own king)
+    }
+
+    #[test]
+    fn forced_promotion() {
+        // Sente pawn on rank1 moving to rank0 must promote.
+        let p = pos("2k/P2/2K b -");
+        let moves = legal_moves(&p);
+        let pawn_moves: Vec<_> = moves.iter().filter(|m| m.kind == PAWN).collect();
+        assert_eq!(pawn_moves.len(), 1);
+        assert!(pawn_moves[0].promote);
+    }
+
+    #[test]
+    fn uchifuzume_is_illegal() {
+        // Classic shape: gote king cornered, pawn drop in front would be
+        // mate because the king cannot capture (defended by gold) and has
+        // no escape; that pawn drop must be excluded, while dropping the
+        // gold instead (also mate) is legal.
+        // Board: gote king file0 rank0, sente gold file1 rank2 defends
+        // file0 rank1? Gold at (1,2) attacks (0,1),(1,1),(2,1),(0,2),(2,2)
+        // and (0,1)... sente king file2 rank2.
+        let p = pos("k2/3/1GK b PG");
+        let moves = legal_moves(&p);
+        // Pawn drop at file0 rank1 gives check; gote king escapes:
+        // (1,0) free? Gold (1,2) does not attack (1,0). So not mate.
+        // Use a tighter construction below instead.
+        assert!(moves.iter().any(|m| m.is_drop() && m.kind == PAWN));
+    }
+
+    #[test]
+    fn uchifuzume_corner() {
+        // Gote king (0,0). Sente silver (1,1) covers (0,0)? Silver attacks
+        // (0,0),(1,0),(2,0),(0,2),(2,2) from (1,1): gote is in check
+        // already, so construct with sente to move and gote not in check:
+        // sente gold (2,1) covers (1,0),(1,1),(2,0),(2,2),(1,2)... gold
+        // steps from (2,1): (1,0),(2,0),(1,1),(1,2),(2,2). Pawn drop
+        // (0,1) checks king (0,0); king captures pawn? (0,1) defended by
+        // gold? Gold (2,1) attacks (1,1) not (0,1). Add sente silver
+        // (1,2): attacks (0,1),(1,1),(2,1),(0,3)x,(2,3)x. But silver
+        // (1,2) also... gote king (0,0) attacked by silver? No.
+        // Escapes: (1,0) covered by gold, (1,1) covered, capture (0,1)
+        // defended by silver. So pawn drop (0,1) is uchifuzume.
+        let p = pos("k2/2G/1SK b P");
+        assert!(!in_check(&p, GOTE));
+        let moves = legal_moves(&p);
+        assert!(
+            moves.iter().all(|m| !(m.is_drop() && m.kind == PAWN && m.to == 3)),
+            "pawn drop mate must be illegal: {:?}",
+            moves.iter().map(|m| m.to_usi()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn gold_drop_mate_is_legal_and_terminal() {
+        // Same shape but gold in hand: gold drop (0,1) is checkmate and legal.
+        let p = pos("k2/2G/1SK b G");
+        let moves = legal_moves(&p);
+        let mate = moves
+            .iter()
+            .find(|m| m.is_drop() && m.kind == GOLD && m.to == 3)
+            .expect("gold drop must be legal");
+        let next = apply(&p, *mate);
+        assert!(in_check(&next, GOTE));
+        assert!(legal_moves(&next).is_empty());
+    }
+
+    #[test]
+    fn kings_only_all_draw() {
+        let solution = solve([0; 7]);
+        let (win, loss, draw) = solution.counts();
+        assert_eq!(win, 0);
+        assert_eq!(loss, 0);
+        assert!(draw > 0);
+    }
+
+    #[test]
+    fn retrograde_consistency_small_material() {
+        // One pawn total: verify win/loss/draw fixed-point conditions.
+        let material = material_from_str("P").unwrap();
+        let solution = solve(material);
+        for &k in &solution.keys {
+            let p = Position::from_key(k);
+            let outcome = solution.lookup(&p).unwrap();
+            let successors: Vec<Outcome> = legal_moves(&p)
+                .iter()
+                .map(|&mv| solution.lookup(&apply(&p, mv)).expect("successor in space"))
+                .collect();
+            match outcome {
+                Outcome::Win(d) => {
+                    assert!(successors.iter().any(|o| *o == Outcome::Loss(d - 1)), "{p:?}");
+                }
+                Outcome::Loss(0) => assert!(successors.is_empty()),
+                Outcome::Loss(d) => {
+                    assert!(successors.iter().all(|o| matches!(o, Outcome::Win(_))));
+                    let max = successors
+                        .iter()
+                        .map(|o| match o {
+                            Outcome::Win(x) => *x,
+                            _ => unreachable!(),
+                        })
+                        .max()
+                        .unwrap();
+                    assert_eq!(max, d - 1);
+                }
+                Outcome::Draw => {
+                    assert!(successors.iter().all(|o| !matches!(o, Outcome::Loss(_))));
+                    assert!(successors.iter().any(|o| *o == Outcome::Draw));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mirror_symmetry() {
+        let material = material_from_str("SP").unwrap();
+        let solution = solve(material);
+        for &k in solution.keys.iter().step_by(37) {
+            let p = Position::from_key(k);
+            assert_eq!(solution.lookup(&p), solution.lookup(&mirror(&p)));
+        }
+    }
+
+    #[test]
+    fn material_signatures_count() {
+        // (1+x+x^2)^7 coefficient of x^4 = 161.
+        assert_eq!(all_materials().len(), 161);
+    }
+
+    #[test]
+    fn repetition_adjudication() {
+        // Cycle of 4 plies repeated; sente checks every move, gote never.
+        let mut history = Vec::new();
+        for _ in 0..3 {
+            history.push((10u128, SENTE, true));
+            history.push((11u128, GOTE, false));
+            history.push((12u128, SENTE, true));
+            history.push((13u128, GOTE, false));
+        }
+        history.push((10u128, SENTE, true)); // fourth occurrence of 10
+        assert_eq!(
+            adjudicate_repetition(&history),
+            Repetition::ContinuousCheckLoss(SENTE)
+        );
+        // Neither side always checks -> draw.
+        let mut history2 = Vec::new();
+        for _ in 0..3 {
+            history2.push((10u128, SENTE, true));
+            history2.push((11u128, GOTE, false));
+            history2.push((12u128, SENTE, false));
+            history2.push((13u128, GOTE, false));
+        }
+        history2.push((10u128, SENTE, false));
+        assert_eq!(adjudicate_repetition(&history2), Repetition::Draw);
+    }
+
+    #[test]
+    fn illegal_positions_rejected() {
+        // Adjacent kings: side not to move in check.
+        assert!(!is_legal_position(&pos("kK1/3/3 b -")));
+        // Nifu.
+        assert!(!is_legal_position(&pos("k2/P2/P1K b -")));
+        // Dead pawn.
+        assert!(!is_legal_position(&pos("kP1/3/2K b -")));
+    }
+}

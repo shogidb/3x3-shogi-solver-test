@@ -1,1 +1,142 @@
-# shogi-test
+# 3x3 shogi strong solver
+
+Strong solving of 3x3 shogi with standard shogi pieces, in Rust, by
+retrograde analysis.
+
+**Strong solving** has one definition: determine the outcome
+(win / loss / draw), the optimal moves, and the distance to mate for
+**every** position. The final goal is every position of 3x3 shogi —
+arbitrary piece counts, placements, and hands. There is no distinguished
+initial position; any position can be given as input and answered.
+
+Implementation is staged by *material signature* (the multiset of
+non-king base kinds on board plus in hands). Captures and promotions
+preserve the signature, so each signature's state space is closed under
+the move rules and can be solved exactly. Solving signature by signature,
+from small piece counts upward, is an implementation stage towards the
+full space, not a redefinition of strong solving.
+
+The full space is large: each square has 29 possibilities (empty, or
+14 piece forms × 2 owners), so the board alone has
+29^9 ≈ 1.45×10^13 configurations before hands. Legality (both kings,
+side not to move not in check, no nifu, no dead pieces) and the material
+signature cut this down to a tractable size per stage.
+
+First focus: **3三将棋 material — 2 pawns, 2 silvers, 2 kings in total**
+(board + hands), signature `SSPP`. This subspace is already solved
+exactly (see results below). The solver itself is general: any material
+signature can be given, e.g. `solve RRBB`, and `query` derives the
+signature from an arbitrary input position.
+
+## Rules
+
+Standard shogi rules on a 3×3 board:
+
+- Pieces: king, rook, bishop, gold, silver, knight, lance, pawn, and
+  their promoted forms, moving as in shogi.
+- Promotion zone is the enemy home rank only (one rank): sente promotes
+  on rank 1 (一段目), gote on rank 3 (三段目), when moving into, out of,
+  or within that rank. Promotion is optional unless the piece would
+  otherwise be dead (pawn/lance on the last rank, knight on the last
+  two ranks), in which case it is forced.
+- Captured pieces go to the capturer's hand (unpromoted) and may be
+  dropped on any empty square, subject to:
+  - **nifu** (二歩): no second unpromoted pawn on a file with an own
+    unpromoted pawn;
+  - **dead pieces** (行き所のない駒): no pawn/lance drop on the last
+    rank, no knight drop on the last two ranks;
+  - **uchifuzume** (打ち歩詰め): a pawn drop that checkmates is illegal.
+- Leaving one's own king in check is illegal (王手放置禁止). The enemy
+  king is never captured; checkmate ends the game. Having no legal move
+  loses, checkmated or not.
+- **Sennichite** (千日手): fourfold repetition of the same position
+  (board, hands, turn) is a draw in the graph solution — unresolved
+  positions after retrograde propagation are exactly the positions from
+  which neither side can force mate, so optimal play cycles.
+  **Continuous-check repetition** (連続王手の千日手) is a loss for the
+  checking side in an actual game. That is a property of the game
+  history, not of a single position, so it is adjudicated separately
+  (`adjudicate_repetition`): if one player's moves in the repetition
+  cycle were all checks, that player loses. A player who can only avoid
+  losing by checking forever does not gain a draw in a real game even
+  though the position is a graph-theoretic draw.
+
+Background: 9マス将棋 (Aono Teruichi) uses a 3×3 board, three chosen
+pieces per side, 40 initial patterns, promotion on the enemy home rank,
+and otherwise standard shogi rules. 3三将棋 in its original form has the
+kings on the board and silver + pawn in each hand. This project is the
+generalisation: arbitrary 3x3 positions with shogi pieces, with no fixed
+initial position.
+
+Sources:
+
+https://prtimes.jp/main/html/rd/p/000000013.000007567.html
+
+https://gentosha-go.com/articles/-/4461
+
+https://happyclam.github.io/shogi33simple
+
+https://www.shogi.or.jp/match/taikyoku_rules/
+
+## Position notation
+
+SFEN-like, 3 ranks separated by `/`, sente uppercase, gote lowercase,
+`+` for promoted, digits for empty runs, then turn (`b`/`w`), then hands
+(`-` if none):
+
+```
+k2/3/2K b SPsp
+```
+
+Ranks are written from gote's home rank (一段目) to sente's (三段目),
+files from 三筋 to 一筋, as in SFEN.
+
+## Usage
+
+```
+cargo run --release -- query 'k2/3/2K b SPsp'   # arbitrary position
+cargo run --release -- solve SSPP               # one material signature
+cargo run --release -- san-san                  # king placements, S+P in hand
+cargo run --release -- all                      # all 161 four-piece signatures
+cargo test --release
+```
+
+## Design
+
+- Bitboards: 9 squares in a `u16`; occupancy per owner, attack masks per
+  piece (step tables + sliding rays for rook/bishop/lance).
+- Position key: `u128` (board 9×6 bits, hands 14×2 bits, turn 1 bit),
+  hashed with a splitmix-style hasher into the position index.
+- Enumeration per material signature with legality filtering, forward
+  edge generation with full legal move generation (including
+  uchifuzume), reverse CSR adjacency, then retrograde propagation:
+  terminal losses (no legal move, DTM 0) → predecessors are wins →
+  positions whose successors are all wins are losses. Residual =
+  draw. DTM is in plies.
+- Mirror symmetry (left-right) is tested; canonicalisation under
+  symmetry is a planned optimisation for larger signatures.
+
+## Results so far
+
+Material `SSPP` (2 silvers, 2 pawns, 2 kings), release build:
+
+| positions | edges | win (side to move) | loss | draw | max DTM | time |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2,116,428 | 6,292,584 | 997,294 | 1,098,178 | 20,956 | 49 plies | ≈8 s |
+
+Example: `k2/3/2K b SPsp` (kings in opposite corners, silver + pawn in
+each hand, sente to move) is a sente win in 27 plies, best move `S*2b`.
+
+Tests (15) cover move generation, nifu, dead drops, forced promotion,
+uchifuzume (illegal pawn-drop mate vs legal gold-drop mate), king
+safety, retrograde fixed-point consistency on a small signature,
+mirror symmetry, kings-only all-draw, and repetition adjudication
+including continuous check.
+
+## Next stages
+
+- Larger material signatures (5, 6, ... non-king pieces), with symmetry
+  canonicalisation and parallel enumeration/propagation.
+- Persistent tablebase files per signature.
+- Continuous-check-aware solving (history-dependent adjudication is
+  implemented; folding it into the graph solution is open).

@@ -22,7 +22,7 @@ The full space is large: each square has 29 possibilities (empty, or
 side not to move not in check, no nifu, no dead pieces) and the material
 signature cut this down to a tractable size per stage.
 
-First focus: **3三将棋 material — 2 pawns, 2 silvers, 2 kings in total**
+First focus: **3x3 shogi (san-san shogi) material — 2 pawns, 2 silvers, 2 kings in total**
 (board + hands), signature `SSPP`. This subspace is solved exactly
 (see results below) and browsable on GitHub Pages, with legal-move
 navigation and optimal moves marked:
@@ -41,7 +41,7 @@ Standard shogi rules on a 3×3 board:
 - Pieces: king, rook, bishop, gold, silver, knight, lance, pawn, and
   their promoted forms, moving as in shogi.
 - Promotion zone is the enemy home rank only (one rank): sente promotes
-  on rank 1 (一段目), gote on rank 3 (三段目), when moving into, out of,
+  on rank 1 (rank 1), gote on rank 3 (rank 3), when moving into, out of,
   or within that rank. Promotion is optional unless the piece would
   otherwise be dead (pawn/lance on the last rank, knight on the last
   two ranks), in which case it is forced.
@@ -67,9 +67,9 @@ Standard shogi rules on a 3×3 board:
   losing by checking forever does not gain a draw in a real game even
   though the position is a graph-theoretic draw.
 
-Background: 9マス将棋 (Aono Teruichi) uses a 3×3 board, three chosen
+Background: 9-masu shogi (Aono Teruichi) uses a 3×3 board, three chosen
 pieces per side, 40 initial patterns, promotion on the enemy home rank,
-and otherwise standard shogi rules. 3三将棋 in its original form has the
+and otherwise standard shogi rules. 3x3 shogi (san-san shogi) in its original form has the
 kings on the board and silver + pawn in each hand. This project is the
 generalisation: arbitrary 3x3 positions with shogi pieces, with no fixed
 initial position.
@@ -94,7 +94,7 @@ SFEN-like, 3 ranks separated by `/`, sente uppercase, gote lowercase,
 k2/3/2K b SPsp
 ```
 
-Ranks are written from gote's home rank (一段目) to sente's (三段目),
+Ranks are written from gote's home rank (rank 1) to sente's (rank 3),
 files from 三筋 to 一筋, as in SFEN.
 
 ## Usage

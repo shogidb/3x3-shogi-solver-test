@@ -310,10 +310,10 @@ if (typeof document !== "undefined") {
   const $ = (id) => document.getElementById(id);
 
   function outcomeText(pos, result) {
-    if (!result) return "この局面はSSPP部分空間の外（歩2・銀2・玉2以外）";
-    if (result.outcome === "draw") return "引き分け（千日手）";
+    if (!result) return "outside the SSPP subspace (not 2 pawns + 2 silvers + 2 kings)";
+    if (result.outcome === "draw") return "draw (repetition)";
     const winner = result.outcome === "win" ? pos.turn : 1 - pos.turn;
-    return `${winner === SENTE ? "先手" : "後手"}の勝ち（${result.dtm}手詰め）`;
+    return `${winner === SENTE ? "sente" : "gote"} wins in ${result.dtm} plies`;
   }
 
   function render() {
@@ -339,11 +339,11 @@ if (typeof document !== "undefined") {
         const n = current.hands[owner][kind - 1];
         if (n) parts.push(KANJI[kind] + (n > 1 ? n : ""));
       }
-      return parts.join(" ") || "なし";
+      return parts.join(" ") || "none";
     };
     $("hands").textContent =
-      `後手の持ち駒: ${handText(GOTE)}　／　先手の持ち駒: ${handText(SENTE)}　／　${current.turn === SENTE ? "先手" : "後手"}番` +
-      (inCheck(current, current.turn) ? "（王手）" : "");
+      `gote hand: ${handText(GOTE)} / sente hand: ${handText(SENTE)} / ${current.turn === SENTE ? "sente" : "gote"} to move` +
+      (inCheck(current, current.turn) ? " (in check)" : "");
     const result = lookup(current);
     $("outcome").textContent = outcomeText(current, result);
     if (result && result.dtm !== null && window.MathJax && MathJax.typesetPromise) {
@@ -373,12 +373,12 @@ if (typeof document !== "undefined") {
   }
 
   window.addEventListener("DOMContentLoaded", async () => {
-    $("status").textContent = "テーブルベース読み込み中…";
+    $("status").textContent = "Loading tablebase…";
     try {
       const n = await loadTable();
-      $("status").textContent = `SSPP部分空間 ${n.toLocaleString()}局面（鏡像対称で正規化）を読み込み済み`;
+      $("status").textContent = `loaded ${n.toLocaleString()} canonical SSPP positions`;
     } catch (e) {
-      $("status").textContent = "テーブルベースの読み込みに失敗: " + e.message;
+      $("status").textContent = "tablebase load failed: " + e.message;
     }
     if (location.hash.length > 1) {
       try { current = parseSfen(decodeURIComponent(location.hash.slice(1))); } catch { /* keep default */ }
@@ -389,7 +389,7 @@ if (typeof document !== "undefined") {
         current = parseSfen($("sfen").value);
         render();
       } catch (e) {
-        $("outcome").textContent = "局面表記のエラー: " + e.message;
+        $("outcome").textContent = "position notation error: " + e.message;
       }
     };
     $("back").onclick = () => { if (history.length) { current = history.pop(); render(); } };

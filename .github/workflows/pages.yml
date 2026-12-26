@@ -17,14 +17,21 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
+      # This repository uses SHA-256 git object format, which
+      # actions/checkout's git cannot fetch yet. Download the static
+      # site files over HTTPS instead of checking out.
+      - name: Download static site files
+        run: |
+          mkdir -p _site
+          for f in index.html app.js sspp.tb; do
+            curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/main/docs/$f" -o "_site/$f"
+          done
+          ls -lh _site
       - uses: actions/configure-pages@v5
         with:
           enablement: true
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: docs
+          path: _site
       - id: deployment
         uses: actions/deploy-pages@v4

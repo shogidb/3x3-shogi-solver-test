@@ -682,6 +682,27 @@ impl Solution {
     pub fn max_dtm(&self) -> i32 {
         self.dtm.iter().copied().max().unwrap_or(-1)
     }
+
+    /// Optimal moves from `pos`: fastest win, slowest loss, or any move
+    /// that keeps the draw.
+    pub fn best_moves(&self, pos: &Position) -> Vec<Move> {
+        let outcome = match self.lookup(pos) {
+            Some(o) => o,
+            None => return Vec::new(),
+        };
+        legal_moves(pos)
+            .into_iter()
+            .filter(|&mv| {
+                let next = apply(pos, mv);
+                match (outcome, self.lookup(&next)) {
+                    (Outcome::Win(d), Some(Outcome::Loss(nd))) => nd == d - 1,
+                    (Outcome::Loss(d), Some(Outcome::Win(nd))) => nd == d - 1,
+                    (Outcome::Draw, Some(Outcome::Draw)) => true,
+                    _ => false,
+                }
+            })
+            .collect()
+    }
 }
 
 /// Enumerate every legal position with the given material signature.
@@ -893,6 +914,55 @@ pub fn solve(material: [u8; 7]) -> Solution {
     }
 
     Solution { material, keys, index, value, dtm, edges: total_edges }
+}
+
+impl Solution {
+    /// Save as a compact binary tablebase: magic, material, count, then
+    /// per position key (u128 LE), value (i8), dtm (i32 LE).
+    pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut buf = Vec::with_capacity(16 + self.keys.len() * 21);
+        buf.extend_from_slice(b"SH33TB01");
+        buf.extend_from_slice(&self.material);
+        buf.push(0);
+        buf.extend_from_slice(&(self.keys.len() as u64).to_le_bytes());
+        for (i, &k) in self.keys.iter().enumerate() {
+            buf.extend_from_slice(&k.to_le_bytes());
+            buf.push(self.value[i] as u8);
+            buf.extend_from_slice(&self.dtm[i].to_le_bytes());
+        }
+        std::fs::File::create(path)?.write_all(&buf)
+    }
+
+    pub fn load(path: &std::path::Path) -> std::io::Result<Solution> {
+        let buf = std::fs::read(path)?;
+        let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad tablebase");
+        if buf.len() < 24 || &buf[..8] != b"SH33TB01" {
+            return Err(bad());
+        }
+        let mut material = [0u8; 7];
+        material.copy_from_slice(&buf[8..15]);
+        let n = u64::from_le_bytes(buf[16..24].try_into().map_err(|_| bad())?) as usize;
+        if buf.len() != 24 + n * 21 {
+            return Err(bad());
+        }
+        let mut keys = Vec::with_capacity(n);
+        let mut value = Vec::with_capacity(n);
+        let mut dtm = Vec::with_capacity(n);
+        let mut index: KeyMap = HashMap::default();
+        index.reserve(n * 2);
+        for i in 0..n {
+            let off = 24 + i * 21;
+            let k = u128::from_le_bytes(buf[off..off + 16].try_into().map_err(|_| bad())?);
+            keys.push(k);
+            index.insert(k, i as u32);
+            value.push(buf[off + 16] as i8);
+            dtm.push(i32::from_le_bytes(
+                buf[off + 17..off + 21].try_into().map_err(|_| bad())?,
+            ));
+        }
+        Ok(Solution { material, keys, index, value, dtm, edges: 0 })
+    }
 }
 
 /// All material signatures with `total` non-king pieces and at most
@@ -1171,6 +1241,19 @@ mod tests {
                     assert!(successors.iter().all(|o| !matches!(o, Outcome::Loss(_))));
                     assert!(successors.iter().any(|o| *o == Outcome::Draw));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn best_moves_are_optimal() {
+        let solution = solve(material_from_str("P").unwrap());
+        for &k in solution.keys.iter().step_by(101) {
+            let p = Position::from_key(k);
+            let best = solution.best_moves(&p);
+            match solution.lookup(&p).unwrap() {
+                Outcome::Loss(0) => assert!(best.is_empty()),
+                _ => assert!(!best.is_empty(), "{p:?}"),
             }
         }
     }

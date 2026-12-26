@@ -127,6 +127,10 @@ Material `SSPP` (2 silvers, 2 pawns, 2 kings), release build:
 Example: `k2/3/2K b SPsp` (kings in opposite corners, silver + pawn in
 each hand, sente to move) is a sente win in 27 plies, best move `S*2b`.
 
+With silver + pawn in each hand and sente to move, **every** legal king
+placement (32 of them) is a sente win, in 1 to 27 plies
+(`cargo run --release -- san-san`).
+
 Tests (15) cover move generation, nifu, dead drops, forced promotion,
 uchifuzume (illegal pawn-drop mate vs legal gold-drop mate), king
 safety, retrograde fixed-point consistency on a small signature,

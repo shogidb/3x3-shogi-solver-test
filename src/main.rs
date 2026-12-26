@@ -69,6 +69,23 @@ fn main() {
                 }
             }
         }
+        Some("build") => {
+            let material = material_from_str(args.get(2).expect("material")).expect("material");
+            let path = args.get(3).expect("tablebase path");
+            let solution = report(material);
+            solution.save(std::path::Path::new(path)).expect("save tablebase");
+            println!("saved {path}");
+        }
+        Some("probe") => {
+            let solution =
+                Solution::load(std::path::Path::new(args.get(2).expect("tablebase path")))
+                    .expect("load tablebase");
+            let pos = Position::from_sfen(args.get(3).expect("position sfen")).expect("position");
+            println!("{} -> {}", pos.to_sfen(), outcome_str(solution.lookup(&pos), pos.turn));
+            let best: Vec<String> =
+                solution.best_moves(&pos).iter().map(|m| m.to_usi()).collect();
+            println!("best: {}", best.join(" "));
+        }
         Some("all") => {
             let start = Instant::now();
             let materials = all_materials();

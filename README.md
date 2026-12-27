@@ -66,7 +66,9 @@ Standard shogi rules on a 3×3 board:
   force that on the opponent while playing non-checking moves
   infinitely often wins). In `SSPP`, of 5,240 canonical graph draws,
   787 are perpetual wins and 362 perpetual losses for the side to
-  move, leaving 4,091 genuine draws. `adjudicate_repetition` also
+  move, leaving 4,091 genuine draws. Mutual continuous check (both players
+  checking forever) is assumed not to occur, without proof; any such
+  position would be classified as a draw. `adjudicate_repetition` also
   adjudicates an actual game history.
 
 Background: 9-masu shogi (Aono Teruichi) uses a 3×3 board, three chosen

@@ -1397,7 +1397,9 @@ impl Solution {
 // for gote. The two winning regions are disjoint (each requires the
 // winner's non-checks infinitely often and the loser's only finitely
 // often); the remainder is a genuine draw. Both players checking
-// forever would need an all-check cycle; the classification leaves any
+// forever would need an all-check cycle (mutual continuous check).
+// Per project decision (2026-12-28) mutual continuous check is assumed
+// not to occur, without proof; the classification leaves any
 // such position a draw, and none is known to exist in shogi.
 // ---------------------------------------------------------------------------
 

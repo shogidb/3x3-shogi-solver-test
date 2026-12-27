@@ -774,14 +774,11 @@ struct KeyIndex {
 const EMPTY_SLOT: u32 = u32::MAX;
 
 fn hash_key(key: u128) -> u64 {
-    // splitmix64 finaliser over the folded key.
-    let mut x = (key as u64) ^ ((key >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^= x >> 31;
-    x
+    // FxHash-style multiply-rotate over the folded key: one multiply
+    // is enough avalanche for Fibonacci home-slot mapping, and this
+    // runs once per edge lookup (the solver's hottest operation).
+    let x = (key as u64) ^ ((key >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (x.rotate_left(23) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95)
 }
 
 impl KeyIndex {
@@ -805,6 +802,34 @@ impl KeyIndex {
             index.slots[slot] = i as u32;
         }
         index
+    }
+
+    /// Lookup against SoA storage, comparing the u64 low part first
+    /// (almost every probe step rejects there, so the hi/top parts
+    /// are rarely touched).
+    fn get_store(&self, key: u128, store: &KeyStore) -> Option<u32> {
+        let capacity = self.slots.len();
+        let lo = key as u64;
+        let hi = (key >> 64) as u32;
+        let top = (key >> 96) as u64;
+        let mut slot = self.home(key);
+        loop {
+            let idx = self.slots[slot];
+            if idx == EMPTY_SLOT {
+                return None;
+            }
+            let i = idx as usize;
+            if store.lo[i] == lo
+                && store.hi[i] == hi
+                && ((store.top[i / 64] >> (i % 64)) & 1) == top
+            {
+                return Some(idx);
+            }
+            slot += 1;
+            if slot == capacity {
+                slot = 0;
+            }
+        }
     }
 
     fn get(&self, key: u128, key_at: impl Fn(u32) -> u128) -> Option<u32> {
@@ -1375,7 +1400,7 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
             } else {
                 next.key()
             };
-            if let Some(j) = index.get(next_key, |i| all_keys.get(i as usize)) {
+            if let Some(j) = index.get_store(next_key, all_keys) {
                 if !seen.contains(&j) {
                     seen.push(j);
                 }
@@ -1701,8 +1726,8 @@ impl Solution {
                 buf.push(b | 0x80);
             }
         }
-        let mut order: Vec<usize> = (0..self.keys.len()).collect();
-        order.sort_unstable_by_key(|&i| self.keys[i]);
+        let mut order: Vec<u32> = (0..self.keys.len() as u32).collect();
+        order.sort_unstable_by_key(|&i| self.keys[i as usize]);
         let mut buf = Vec::with_capacity(24 + self.keys.len() * 3);
         buf.extend_from_slice(b"SH33C003");
         buf.extend_from_slice(&self.material);
@@ -1710,10 +1735,12 @@ impl Solution {
         buf.extend_from_slice(&(self.keys.len() as u64).to_le_bytes());
         let mut prev: u128 = 0;
         for &i in &order {
+            let i = i as usize;
             write_varint(&mut buf, self.keys[i] - prev);
             prev = self.keys[i];
         }
         for &i in &order {
+            let i = i as usize;
             let code: u128 = match self.value[i] {
                 0 => match self.perpetual[i] {
                     1 => 1,
@@ -1959,7 +1986,7 @@ fn classify_perpetual(keys: &KeyStore, index: &KeyIndex, value: &[i8], canonical
         for mv in legal_moves(p) {
             let next = apply(p, mv);
             let nkey = if canonical { canonical_key(&next) } else { next.key() };
-            if let Some(j) = index.get(nkey, |i| keys.get(i as usize)) {
+            if let Some(j) = index.get_store(nkey, keys) {
                 if value[j as usize] == 0 {
                     let succ = pos_index[&next.key()];
                     let gives_check = in_check(&next, next.turn);
@@ -2185,6 +2212,33 @@ fn swap_owner_cell(c: u128) -> u128 {
 /// move, so storing only the smallest key of each orbit quarters the
 /// space. This is the same normalisation the dobutsu-shogi strong
 /// solver uses (rotate to sente-to-move, then mirror-min).
+/// Per-rank (18-bit) board transform tables: mirror left-right,
+/// swap owners, and both. Board transforms then cost 9 table
+/// lookups instead of 9 cell extractions with branches.
+struct RankTables {
+    mirror: Vec<u32>,
+    swap: Vec<u32>,
+    mirror_swap: Vec<u32>,
+}
+
+fn rank_tables() -> &'static RankTables {
+    static TABLES: std::sync::OnceLock<RankTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut mirror = vec![0u32; 1 << 18];
+        let mut swap = vec![0u32; 1 << 18];
+        let mut mirror_swap = vec![0u32; 1 << 18];
+        for rank_bits in 0..(1u32 << 18) {
+            let cell = |f: u32| (rank_bits >> (f * 6)) & 0x3f;
+            let (c0, c1, c2) = (cell(0), cell(1), cell(2));
+            mirror[rank_bits as usize] = c2 | (c1 << 6) | (c0 << 12);
+            let s = |c: u32| swap_owner_cell(c as u128) as u32;
+            swap[rank_bits as usize] = s(c0) | (s(c1) << 6) | (s(c2) << 12);
+            mirror_swap[rank_bits as usize] = s(c2) | (s(c1) << 6) | (s(c0) << 12);
+        }
+        RankTables { mirror, swap, mirror_swap }
+    })
+}
+
 fn canonical_key_from_key(key: u128) -> u128 {
     let board_bits = key & ((1u128 << 54) - 1);
     let high = key >> 54; // hands (42 bits) + turn (1 bit)
@@ -2195,21 +2249,22 @@ fn canonical_key_from_key(key: u128) -> u128 {
         | ((high >> HAND_BITS_PER_OWNER) & hand_mask)
         | (((high >> (2 * HAND_BITS_PER_OWNER)) ^ 1) << (2 * HAND_BITS_PER_OWNER));
 
-    let cell = |sq: u32| (board_bits >> (sq * 6)) & 0x3f;
     // Rotated board (square sq -> 8 - sq) and top-bottom flipped board
-    // (rank r -> 2 - r), both with owners swapped.
-    let mut rotated: u128 = 0;
-    let mut flipped: u128 = 0;
-    for sq in 0..9u32 {
-        let c = swap_owner_cell(cell(sq));
-        if c != 0 {
-            rotated |= c << ((8 - sq) * 6);
-            let rank = sq / 3;
-            let file = sq % 3;
-            flipped |= c << (((2 - rank) * 3 + file) * 6);
-        }
-    }
-    let mirror_candidate = (high << 54) | mirror_board_bits(board_bits);
+    // (rank r -> 2 - r), both with owners swapped, via rank tables:
+    // rank order reverses, each rank transforms independently.
+    let tables = rank_tables();
+    let rank = |r: u32| ((board_bits >> (r * 18)) & 0x3_ffff) as usize;
+    let (r0, r1, r2) = (rank(0), rank(1), rank(2));
+    let mirrored = tables.mirror[r0] as u128
+        | ((tables.mirror[r1] as u128) << 18)
+        | ((tables.mirror[r2] as u128) << 36);
+    let flipped = tables.swap[r2] as u128
+        | ((tables.swap[r1] as u128) << 18)
+        | ((tables.swap[r0] as u128) << 36);
+    let rotated = tables.mirror_swap[r2] as u128
+        | ((tables.mirror_swap[r1] as u128) << 18)
+        | ((tables.mirror_swap[r0] as u128) << 36);
+    let mirror_candidate = (high << 54) | mirrored;
     let rotated_candidate = (swapped_high << 54) | rotated;
     let flipped_candidate = (swapped_high << 54) | flipped;
     key.min(mirror_candidate).min(rotated_candidate).min(flipped_candidate)

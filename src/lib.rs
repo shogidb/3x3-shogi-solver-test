@@ -1890,8 +1890,55 @@ impl Solution {
                 buf.push(b | 0x80);
             }
         }
-        let mut order: Vec<u32> = (0..self.keys.len() as u32).collect();
-        order.sort_unstable_by_key(|&i| self.keys[i as usize]);
+        let timing = std::env::var_os("SH33_TIMING").is_some();
+        let t_save = std::time::Instant::now();
+        // MSD radix sort of indices by key: bucket by 16-bit digits
+        // from the top, recursing into buckets. A plain
+        // sort_unstable_by_key over tens of millions of u128 keys
+        // (random access per comparison) took ~4.6 s for RBSLP,
+        // dwarfing the varint encoding itself; a single top-digit
+        // bucket pass barely helps because the top bits (turn +
+        // hand counts) are skewed.
+        fn msd_sort(order: &mut [u32], aux: &mut [u32], keys: &[u128], shift: i32) {
+            if order.len() < 8192 || shift < 0 {
+                order.sort_unstable_by_key(|&i| keys[i as usize]);
+                return;
+            }
+            let mut counts = vec![0u32; 1 << 16];
+            for &i in order.iter() {
+                counts[((keys[i as usize] >> shift) & 0xffff) as usize] += 1;
+            }
+            let mut starts = vec![0u32; (1 << 16) + 1];
+            for i in 0..(1 << 16) {
+                starts[i + 1] = starts[i] + counts[i];
+            }
+            let mut cursor = starts[..(1 << 16)].to_vec();
+            for &i in order.iter() {
+                let b = ((keys[i as usize] >> shift) & 0xffff) as usize;
+                aux[cursor[b] as usize] = i;
+                cursor[b] += 1;
+            }
+            order.copy_from_slice(aux);
+            for b in 0..(1 << 16) {
+                let lo = starts[b] as usize;
+                let hi = starts[b + 1] as usize;
+                if hi - lo > 1 {
+                    let (sub_order, sub_aux) = (
+                        &mut order[lo..hi],
+                        &mut aux[lo..hi],
+                    );
+                    msd_sort(sub_order, sub_aux, keys, shift - 16);
+                }
+            }
+        }
+        let n = self.keys.len();
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        let mut aux = vec![0u32; n];
+        msd_sort(&mut order, &mut aux, &self.keys, 81);
+        drop(aux);
+        if timing {
+            eprintln!("[timing] save sort: {:.3}s", t_save.elapsed().as_secs_f64());
+        }
         let mut buf = Vec::with_capacity(24 + self.keys.len() * 3);
         buf.extend_from_slice(b"SH33C003");
         buf.extend_from_slice(&self.material);
@@ -1916,6 +1963,9 @@ impl Solution {
                 _ => self.dtm[i] as u128 + 3,
             };
             write_varint(&mut buf, code);
+        }
+        if timing {
+            eprintln!("[timing] save encode: {:.3}s", t_save.elapsed().as_secs_f64());
         }
         std::fs::File::create(path)?.write_all(&buf)
     }

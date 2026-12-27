@@ -629,29 +629,46 @@ struct MoveContext {
     mover_king: Option<usize>,
     enemy_king: Option<usize>,
     occupancy: u16,
+    own: u16,
     in_check: bool,
 }
 
 impl MoveContext {
     fn new(pos: &Position) -> Self {
-        let occupancy = pos.occupancy(SENTE) | pos.occupancy(GOTE);
-        let mover_king = pos.king_square(pos.turn);
+        // One board pass for occupancies and king squares (this runs
+        // once per position in edge generation).
+        let mut own = 0u16;
+        let mut enemy = 0u16;
+        let mut mover_king = None;
+        let mut enemy_king = None;
+        for (sq, &c) in pos.board.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            if cell_owner(c) == pos.turn {
+                own |= 1 << sq;
+                if cell_kind(c) == KING {
+                    mover_king = Some(sq);
+                }
+            } else {
+                enemy |= 1 << sq;
+                if cell_kind(c) == KING {
+                    enemy_king = Some(sq);
+                }
+            }
+        }
+        let occupancy = own | enemy;
         let in_check = match mover_king {
             Some(ksq) => is_square_attacked(pos, ksq, 1 - pos.turn, occupancy),
             None => false,
         };
-        MoveContext {
-            mover_king,
-            enemy_king: pos.king_square(1 - pos.turn),
-            occupancy,
-            in_check,
-        }
+        MoveContext { mover_king, enemy_king, occupancy, own, in_check }
     }
 }
 
 fn legal_moves_into(pos: &Position, buf: &mut Vec<Move>) {
     let ctx = MoveContext::new(pos);
-    pseudo_moves_into(pos, buf, ctx.enemy_king);
+    pseudo_moves_into_ctx(pos, buf, &ctx);
     buf.retain(|&mv| move_is_legal(pos, mv, 0, &ctx));
 }
 
@@ -662,11 +679,17 @@ fn pseudo_moves(pos: &Position) -> Vec<Move> {
 }
 
 fn pseudo_moves_into(pos: &Position, moves: &mut Vec<Move>, enemy_king: Option<usize>) {
+    let ctx = MoveContext::new(pos);
+    debug_assert_eq!(ctx.enemy_king, enemy_king);
+    pseudo_moves_into_ctx(pos, moves, &ctx);
+}
+
+fn pseudo_moves_into_ctx(pos: &Position, moves: &mut Vec<Move>, ctx: &MoveContext) {
     moves.clear();
     let mover = pos.turn;
-    let own = pos.occupancy(mover);
-    let enemy = pos.occupancy(1 - mover);
-    let occupancy = own | enemy;
+    let own = ctx.own;
+    let occupancy = ctx.occupancy;
+    let enemy_king = ctx.enemy_king;
 
     // Board moves.
     let mut bb = own;
@@ -701,7 +724,7 @@ fn pseudo_moves_into(pos: &Position, moves: &mut Vec<Move>, enemy_king: Option<u
     }
 
     // Drops.
-    let occupied = own | enemy;
+    let occupied = occupancy;
     // Files already holding an unpromoted own pawn (nifu), computed once.
     let mut pawn_files = 0u8;
     if pos.hands[mover as usize][(PAWN - 1) as usize] > 0 {

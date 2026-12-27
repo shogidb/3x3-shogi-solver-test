@@ -1,144 +1,40 @@
-material NLLPP  positions   3936522 edges   10143475 win   1697202 loss   2207930 draw     31390 max_dtm  58 time 4.885s
-material NNLPP  positions   3148772 edges    7959628 win   1321751 loss   1785164 draw     41857 max_dtm  65 time 3.964s
-material NNLLP  positions   3174429 edges    8053477 win   1342312 loss   1802996 draw     29121 max_dtm  64 time 3.697s
-material SLLPP  positions   5615301 edges   15450765 win   2486623 loss   3098538 draw     30140 max_dtm  61 time 7.137s
-material SNLPP  positions   8857797 edges   23888770 win   3837546 loss   4967681 draw     52570 max_dtm  55 time 11.389s
-material SNLLP  positions   8928574 edges   24140868 win   3876643 loss   5004768 draw     47163 max_dtm  57 time 11.432s
-material SNNPP  positions   3556327 edges    9381042 win   1501344 loss   2029798 draw     25185 max_dtm  53 time 4.281s
-material SNNLP  positions   7093967 edges   18773789 win   3002199 loss   4048587 draw     43181 max_dtm  55 time 9.460s
-material SNNLL  positions   3566772 edges    9455663 win   1512324 loss   2035351 draw     19097 max_dtm  55 time 4.577s
-material SSLPP  positions   6381039 edges   18251311 win   2812219 loss   3530782 draw     38038 max_dtm  61 time 8.645s
-material SSLLP  positions   6430531 edges   18421549 win   2833227 loss   3558198 draw     39106 max_dtm  72 time 9.126s
-material SSNPP  positions   5052133 edges   14105091 win   2173888 loss   2850258 draw     27987 max_dtm  64 time 6.189s
-material SSNLP  positions  10073320 edges   28178989 win   4333587 loss   5686750 draw     52983 max_dtm  70 time 12.997s
-material SSNLL  positions   5065773 edges   14187221 win   2179065 loss   2860193 draw     26515 max_dtm  67 time 6.570s
-material SSNNP  positions   4016234 edges   10958466 win   1680094 loss   2314281 draw     21859 max_dtm  71 time 4.813s
-material SSNNL  positions   3994602 edges   10914111 win   1672411 loss   2304634 draw     17557 max_dtm  64 time 4.742s
-material GLLPP  positions   3068702 edges    8299792 win   1328290 loss   1725157 draw     15255 max_dtm  59 time 3.552s
-material GNLPP  positions   4845363 edges   12844748 win   2044149 loss   2766734 draw     34480 max_dtm  59 time 5.688s
-material GNLLP  positions   4883652 edges   12979951 win   2068876 loss   2790280 draw     24496 max_dtm  59 time 5.761s
-material GNNPP  positions   1944602 edges    5038071 win    797616 loss   1128953 draw     18033 max_dtm  54 time 2.048s
-material GNNLP  positions   3880020 edges   10085708 win   1598178 loss   2255108 draw     26734 max_dtm  54 time 4.734s
-material GNNLL  positions   1949829 edges    5077161 win    805235 loss   1133608 draw     10986 max_dtm  52 time 2.166s
-material GSLPP  positions   6937238 edges   19603027 win   2995465 loss   3894418 draw     47355 max_dtm  72 time 8.925s
-material GSLLP  positions   6990595 edges   19784262 win   3021658 loss   3926834 draw     42103 max_dtm  69 time 8.978s
-material GSNPP  positions   5495759 edges   15165022 win   2313886 loss   3141335 draw     40538 max_dtm  65 time 6.611s
-material GSNLP  positions  10961296 edges   30302644 win   4624489 loss   6277980 draw     58827 max_dtm  71 time 14.241s
-material GSNLL  positions   5509481 edges   15248701 win   2326602 loss   3156305 draw     26574 max_dtm  59 time 7.097s
-material GSNNP  positions   4368254 edges   11776207 win   1789365 loss   2552580 draw     26309 max_dtm  63 time 5.164s
-material GSNNL  positions   4344080 edges   11725357 win   1779950 loss   2542502 draw     21628 max_dtm  74 time 5.146s
-material GSSPP  positions   3974196 edges   11617048 win   1709980 loss   2248879 draw     15337 max_dtm  64 time 4.769s
-material GSSLP  positions   7922839 edges   23174440 win   3399728 loss   4487746 draw     35365 max_dtm  64 time 10.670s
-material GSSLL  positions   3982673 edges   11654359 win   1708017 loss   2255724 draw     18932 max_dtm  65 time 5.003s
-material GSSNP  positions   6231156 edges   17731045 win   2590026 loss   3609279 draw     31851 max_dtm  66 time 7.875s
-material GSSNL  positions   6196300 edges   17638192 win   2571003 loss   3592284 draw     33013 max_dtm  91 time 7.787s
-material GSSNN  positions   2449893 edges    6774992 win    981687 loss   1455654 draw     12552 max_dtm  61 time 2.775s
-material GGLPP  positions   1946751 edges    5381119 win    816238 loss   1120446 draw     10067 max_dtm  52 time 2.224s
-material GGLLP  positions   1961404 edges    5430568 win    823261 loss   1128882 draw      9261 max_dtm  54 time 2.257s
-material GGNPP  positions   1542792 edges    4162879 win    629105 loss    904092 draw      9595 max_dtm  57 time 1.680s
-material GGNLP  positions   3077884 edges    8322403 win   1258035 loss   1804408 draw     15441 max_dtm  56 time 3.684s
-material GGNLL  positions   1545996 edges    4184897 win    632768 loss    906315 draw      6913 max_dtm  53 time 1.725s
-material GGNNP  positions   1225624 edges    3226511 win    485347 loss    732443 draw      7834 max_dtm  52 time 1.271s
-material GGNNL  positions   1218515 edges    3211899 win    483475 loss    728745 draw      6295 max_dtm  52 time 1.386s
-material GGSPP  positions   2218863 edges    6384155 win    931023 loss   1276264 draw     11576 max_dtm  62 time 2.463s
-material GGSLP  positions   4424757 edges   12739900 win   1847485 loss   2542245 draw     35027 max_dtm  52 time 5.468s
-material GGSLL  positions   2222752 edges    6401992 win    929813 loss   1278717 draw     14222 max_dtm  51 time 2.543s
-material GGSNP  positions   3481118 edges    9751764 win   1411492 loss   2050801 draw     18825 max_dtm  55 time 4.083s
-material GGSNL  positions   3460780 edges    9697704 win   1399883 loss   2038216 draw     22681 max_dtm  55 time 4.282s
-material GGSNN  positions   1367092 edges    3717892 win    533576 loss    825804 draw      7712 max_dtm  44 time 1.400s
-material GGSSP  positions   2527293 edges    7492638 win   1041232 loss   1479876 draw      6185 max_dtm  55 time 2.968s
-material GGSSL  positions   2512182 edges    7442956 win   1030201 loss   1473710 draw      8271 max_dtm  51 time 3.024s
-material GGSSN  positions   1960300 edges    5624725 win    773449 loss   1179726 draw      7125 max_dtm  48 time 2.162s
-material BLLPP  positions   5515037 edges   14688710 win   2374609 loss   3117827 draw     22601 max_dtm  48 time 6.893s
-material BNLPP  positions   8684335 edges   22589671 win   3655357 loss   5003634 draw     25344 max_dtm  56 time 11.169s
-material BNLLP  positions   8756428 edges   22830021 win   3687019 loss   5040784 draw     28625 max_dtm  51 time 11.517s
-material BNNPP  positions   3479508 edges    8820302 win   1427237 loss   2043354 draw      8917 max_dtm  45 time 4.125s
-material BNNLP  positions   6944070 edges   17658999 win   2849670 loss   4075138 draw     19262 max_dtm  45 time 8.912s
-material BNNLL  positions   3491135 edges    8890971 win   1432885 loss   2047945 draw     10305 max_dtm  45 time 4.225s
-material BSLPP  positions  12400538 edges   34211462 win   5311362 loss   7041604 draw     47572 max_dtm  62 time 18.327s
-material BSLLP  positions  12500792 edges   34533292 win   5353665 loss   7104024 draw     43103 max_dtm  62 time 17.269s
-material BSNPP  positions   9797853 edges   26267701 win   4085656 loss   5688429 draw     23768 max_dtm  65 time 12.441s
-material BSNLP  positions  19545584 edges   52497674 win   8146762 loss  11348370 draw     50452 max_dtm  69 time 30.575s
-material BSNLL  positions   9828582 edges   26419800 win   4095315 loss   5709422 draw     23845 max_dtm  60 time 13.308s
-material BSNNP  positions   7775766 edges   20279038 win   3146328 loss   4616338 draw     13100 max_dtm  63 time 9.757s
-material BSNNL  positions   7734600 edges   20194049 win   3124653 loss   4592850 draw     17097 max_dtm  64 time 10.663s
-material BSSPP  positions   7067050 edges   19967255 win   2989167 loss   4056649 draw     21234 max_dtm  60 time 8.993s
-material BSSLP  positions  14091314 edges   39842275 win   5947935 loss   8101740 draw     41639 max_dtm  64 time 19.022s
-material BSSLL  positions   7086576 edges   20037401 win   2985739 loss   4079984 draw     20853 max_dtm  69 time 9.190s
-material BSSNP  positions  11051563 edges   30206830 win   4512906 loss   6513346 draw     25311 max_dtm  93 time 14.509s
-material BSSNL  positions  10992341 edges   30052003 win   4475075 loss   6488839 draw     28427 max_dtm  61 time 14.584s
-material BSSNN  positions   4338050 edges   11451463 win   1702775 loss   2627015 draw      8260 max_dtm  57 time 5.617s
-material BGLPP  positions   6806590 edges   18610781 win   2857830 loss   3918712 draw     30048 max_dtm  46 time 9.344s
-material BGLLP  positions   6861133 edges   18784471 win   2879150 loss   3948623 draw     33360 max_dtm  54 time 8.903s
-material BGNPP  positions   5381918 edges   14312032 win   2201289 loss   3163934 draw     16695 max_dtm  57 time 6.608s
-material BGNLP  positions  10739534 edges   28610380 win   4391402 loss   6311751 draw     36381 max_dtm  57 time 14.797s
-material BGNLL  positions   5397598 edges   14390765 win   2204396 loss   3172407 draw     20795 max_dtm  53 time 7.011s
-material BGNNP  positions   4271157 edges   11050682 win   1691347 loss   2563980 draw     15830 max_dtm  52 time 5.030s
-material BGNNL  positions   4247853 edges   11001444 win   1678728 loss   2551720 draw     17405 max_dtm  73 time 5.288s
-material BGSPP  positions   7714913 edges   21717714 win   3205916 loss   4482098 draw     26899 max_dtm  59 time 10.018s
-material BGSLP  positions  15388344 edges   43341875 win   6385818 loss   8951606 draw     50920 max_dtm  55 time 22.325s
-material BGSLL  positions   7734903 edges   21786291 win   3206293 loss   4504874 draw     23736 max_dtm  55 time 10.452s
-material BGSNP  positions  12077696 edges   32930980 win   4848746 loss   7193401 draw     35549 max_dtm  55 time 15.834s
-material BGSNL  positions  12011324 edges   32752249 win   4811071 loss   7165455 draw     34798 max_dtm  53 time 16.140s
-material BGSNN  positions   4738589 edges   12487420 win   1831021 loss   2895054 draw     12514 max_dtm  62 time 5.668s
-material BGSSP  positions   8740153 edges   25040731 win   3543992 loss   5180853 draw     15308 max_dtm  58 time 11.356s
-material BGSSL  positions   8690937 edges   24878878 win   3509229 loss   5163084 draw     18624 max_dtm  61 time 11.472s
-material BGSSN  positions   6764619 edges   18626522 win   2625743 loss   4129824 draw      9052 max_dtm  51 time 8.705s
-material BGGPP  positions   2173884 edges    6046686 win    885656 loss   1281232 draw      6996 max_dtm  48 time 2.577s
-material BGGLP  positions   4337202 edges   12071601 win   1760999 loss   2556306 draw     19897 max_dtm  47 time 5.286s
-material BGGLL  positions   2178665 edges    6063170 win    881477 loss   1284108 draw     13080 max_dtm  45 time 2.720s
-material BGGNP  positions   3405679 edges    9181800 win   1336590 loss   2054275 draw     14814 max_dtm  55 time 4.157s
-material BGGNL  positions   3386081 edges    9129109 win   1326778 loss   2044693 draw     14610 max_dtm  55 time 4.051s
-material BGGNN  positions   1334871 edges    3476408 win    500869 loss    823875 draw     10127 max_dtm  43 time 1.396s
-material BGGSP  positions   4901866 edges   13965916 win   1950191 loss   2942527 draw      9148 max_dtm  56 time 6.020s
-material BGGSL  positions   4873104 edges   13870207 win   1930810 loss   2930704 draw     11590 max_dtm  50 time 6.395s
-material BGGSN  positions   3794634 edges   10401779 win   1445971 loss   2342777 draw      5886 max_dtm  41 time 4.604s
-material BGGSS  positions   2757587 edges    7930053 win   1061141 loss   1694848 draw      1598 max_dtm  53 time 3.327s
-material BBLPP  positions   6125254 edges   16242645 win   2542472 loss   3570539 draw     12243 max_dtm  56 time 7.721s
-material BBLLP  positions   6176497 edges   16396875 win   2561990 loss   3601061 draw     13446 max_dtm  52 time 8.071s
-material BBNPP  positions   4828946 edges   12383484 win   1945722 loss   2876390 draw      6834 max_dtm  62 time 5.847s
-material BBNLP  positions   9637921 edges   24764674 win   3882579 loss   5740627 draw     14715 max_dtm  55 time 12.870s
-material BBNLL  positions   4845656 edges   12454946 win   1949890 loss   2888564 draw      7202 max_dtm  54 time 5.989s
-material BBNNP  positions   3824990 edges    9493152 win   1491109 loss   2329961 draw      3920 max_dtm  62 time 5.206s
-material BBNNL  positions   3804832 edges    9451903 win   1480754 loss   2319776 draw      4302 max_dtm  49 time 4.948s
-material BBSPP  positions   6904397 edges   18658472 win   2821164 loss   4074220 draw      9013 max_dtm  71 time 9.640s
-material BBSLP  positions  13774101 edges   37251889 win   5620556 loss   8135320 draw     18225 max_dtm  76 time 19.543s
-material BBSLL  positions   6925948 edges   18721721 win   2820904 loss   4095809 draw      9235 max_dtm  82 time 9.522s
-material BBSNP  positions  10776998 edges   28003977 win   4236557 loss   6526652 draw     13789 max_dtm  69 time 14.007s
-material BBSNL  positions  10719684 edges   27853725 win   4202792 loss   6503213 draw     13679 max_dtm  70 time 13.977s
-material BBSNN  positions   4219341 edges   10512532 win   1586149 loss   2626746 draw      6446 max_dtm  55 time 5.028s
-material BBSSP  positions   7779341 edges   21140143 win   3077839 loss   4689919 draw     11583 max_dtm  58 time 10.164s
-material BBSSL  positions   7736860 edges   21004246 win   3047227 loss   4673754 draw     15879 max_dtm  56 time 10.715s
-material BBSSN  positions   6001587 edges   15515613 win   2258019 loss   3730200 draw     13368 max_dtm  54 time 7.541s
-material BBGPP  positions   3804751 edges   10281798 win   1530445 loss   2266492 draw      7814 max_dtm  54 time 4.760s
-material BBGLP  positions   7592704 edges   20531526 win   3049034 loss   4526281 draw     17389 max_dtm  58 time 10.386s
-material BBGLL  positions   3815911 edges   10313094 win   1529102 loss   2277565 draw      9244 max_dtm  55 time 5.806s
-material BBGNP  positions   5945979 edges   15481424 win   2302224 loss   3631388 draw     12367 max_dtm  45 time 7.929s
-material BBGNL  positions   5913467 edges   15393593 win   2284387 loss   3616007 draw     13073 max_dtm  45 time 7.611s
-material BBGNN  positions   2327258 edges    5818990 win    862490 loss   1460564 draw      4204 max_dtm  47 time 2.840s
-material BBGSP  positions   8530283 edges   23312776 win   3335580 loss   5185877 draw      8826 max_dtm  49 time 11.527s
-material BBGSL  positions   8482669 edges   23155216 win   3306878 loss   5168579 draw      7212 max_dtm  51 time 11.805s
-material BBGSN  positions   6586357 edges   17171609 win   2454747 loss   4125581 draw      6029 max_dtm  58 time 8.576s
-material BBGSS  positions   4770965 edges   12958564 win   1786250 loss   2982649 draw      2066 max_dtm  53 time 5.932s
-material BBGGP  positions   2413789 edges    6587934 win    928256 loss   1481983 draw      3550 max_dtm  37 time 2.998s
-material BBGGL  positions   2399728 edges    6540803 win    920416 loss   1475862 draw      3450 max_dtm  37 time 3.257s
-material BBGGN  positions   1864348 edges    4863431 win    684220 loss   1177760 draw      2368 max_dtm  40 time 2.314s
-material BBGGS  positions   2686100 edges    7336355 win    994234 loss   1689769 draw      2097 max_dtm  47 time 3.189s
-material RLLPP  positions   5032082 edges   12237453 win   2029745 loss   2990637 draw     11700 max_dtm  47 time 6.116s
-material RNLPP  positions   7952580 edges   18951550 win   3134754 loss   4800469 draw     17357 max_dtm  45 time 10.178s
-material RNLLP  positions   8011610 edges   19116685 win   3155505 loss   4836726 draw     19379 max_dtm  46 time 10.419s
-material RNNPP  positions   3195197 edges    7438273 win   1227809 loss   1960616 draw      6772 max_dtm  36 time 3.825s
-material RNNLP  positions   6371266 edges   14855844 win   2445285 loss   3908915 draw     17066 max_dtm  38 time 8.404s
-material RNNLL  positions   3201011 edges    7468028 win   1227137 loss   1964943 draw      8931 max_dtm  38 time 3.734s
-material RSLPP  positions  11386306 edges   29008353 win   4594097 loss   6753264 draw     38945 max_dtm  57 time 15.666s
-material RSLLP  positions  11468740 edges   29227906 win   4621037 loss   6810507 draw     37196 max_dtm  53 time 15.148s
-material RSNPP  positions   9030329 edges   22469377 win   3552552 loss   5450104 draw     27673 max_dtm  48 time 11.200s
-material RSNLP  positions  17999516 edges   44801526 win   7069365 loss  10881393 draw     48758 max_dtm  50 time 23.863s
-material RSNLL  positions   9045582 edges   22516843 win   3547657 loss   5475127 draw     22798 max_dtm  46 time 11.714s
-material RSNNP  positions   7181883 edges   17428240 win   2740215 loss   4423082 draw     18586 max_dtm  47 time 8.773s
-material RSNNL  positions   7139601 edges   17323229 win   2718099 loss   4404669 draw     16833 max_dtm  46 time 9.328s
-material RSSPP  positions   6530682 edges   17264050 win   2610792 loss   3901217 draw     18673 max_dtm  43 time 8.921s
-material RSSLP  positions  13011315 edges   34369408 win   5187463 loss   7795031 draw     28821 max_dtm  59 time 17.819s
-material RSSLL  positions   6539612 edges   17264405 win   2599881 loss   3924732 draw     14999 max_dtm  56 time 8.712s
-material RSSNP  positions  10245316 edges   26336775 win   3955266 loss   6261846 draw     28204 max_dtm  48 time 13.252s
-material RSSNL  positions  10184668 edges   26157574 win   3917725 loss   6238162 draw     28781 max_dtm  46 time 13.939s
+material NLLPP  positions   3936522 edges   10143475 win   1697202 loss   2207930 draw     28220 pwin    2251 ploss     919 max_dtm  58 time 5.428s
+material NNLPP  positions   3148772 edges    7959628 win   1321751 loss   1785164 draw     40632 pwin     867 ploss     358 max_dtm  65 time 4.344s
+material NNLLP  positions   3174429 edges    8053477 win   1342312 loss   1802996 draw     27798 pwin     935 ploss     388 max_dtm  64 time 4.455s
+material SLLPP  positions   5615301 edges   15450765 win   2486623 loss   3098538 draw     16135 pwin    8901 ploss    5104 max_dtm  61 time 7.557s
+material SNLPP  positions   8857797 edges   23888770 win   3837546 loss   4967681 draw     34755 pwin   11949 ploss    5866 max_dtm  55 time 11.878s
+material SNLLP  positions   8928574 edges   24140868 win   3876643 loss   5004768 draw     26961 pwin   13476 ploss    6726 max_dtm  57 time 12.701s
+material SNNPP  positions   3556327 edges    9381042 win   1501344 loss   2029798 draw     19844 pwin    3723 ploss    1618 max_dtm  53 time 4.352s
+material SNNLP  positions   7093967 edges   18773789 win   3002199 loss   4048587 draw     30950 pwin    8553 ploss    3678 max_dtm  55 time 9.395s
+material SNNLL  positions   3566772 edges    9455663 win   1512324 loss   2035351 draw     12215 pwin    4793 ploss    2089 max_dtm  55 time 4.519s
+material SSLPP  positions   6381039 edges   18251311 win   2812219 loss   3530782 draw     25611 pwin    7920 ploss    4507 max_dtm  61 time 8.719s
+material SSLLP  positions   6430531 edges   18421549 win   2833227 loss   3558198 draw     26014 pwin    8559 ploss    4533 max_dtm  72 time 8.751s
+material SSNPP  positions   5052133 edges   14105091 win   2173888 loss   2850258 draw     19730 pwin    5294 ploss    2963 max_dtm  64 time 6.458s
+material SSNLP  positions  10073320 edges   28178989 win   4333587 loss   5686750 draw     35734 pwin   11416 ploss    5833 max_dtm  70 time 13.575s
+material SSNLL  positions   5065773 edges   14187221 win   2179065 loss   2860193 draw     17895 pwin    5838 ploss    2782 max_dtm  67 time 7.017s
+material SSNNP  positions   4016234 edges   10958466 win   1680094 loss   2314281 draw     15552 pwin    4217 ploss    2090 max_dtm  71 time 5.093s
+material SSNNL  positions   3994602 edges   10914111 win   1672411 loss   2304634 draw     10732 pwin    4547 ploss    2278 max_dtm  64 time 5.212s
+material GLLPP  positions   3068702 edges    8299792 win   1328290 loss   1725157 draw     11044 pwin    3218 ploss     993 max_dtm  59 time 3.752s
+material GNLPP  positions   4845363 edges   12844748 win   2044149 loss   2766734 draw     26078 pwin    6110 ploss    2292 max_dtm  59 time 6.498s
+material GNLLP  positions   4883652 edges   12979951 win   2068876 loss   2790280 draw     15837 pwin    6367 ploss    2292 max_dtm  59 time 6.420s
+material GNNPP  positions   1944602 edges    5038071 win    797616 loss   1128953 draw     14702 pwin    2394 ploss     937 max_dtm  54 time 2.501s
+material GNNLP  positions   3880020 edges   10085708 win   1598178 loss   2255108 draw     19802 pwin    5022 ploss    1910 max_dtm  54 time 4.956s
+material GNNLL  positions   1949829 edges    5077161 win    805235 loss   1133608 draw      7478 pwin    2564 ploss     944 max_dtm  52 time 2.456s
+material GSLPP  positions   6937238 edges   19603027 win   2995465 loss   3894418 draw     11510 pwin   23506 ploss   12339 max_dtm  72 time 9.769s
+material GSLLP  positions   6990595 edges   19784262 win   3021658 loss   3926834 draw      8628 pwin   22016 ploss   11459 max_dtm  69 time 9.741s
+material GSNPP  positions   5495759 edges   15165022 win   2313886 loss   3141335 draw     21190 pwin   13021 ploss    6327 max_dtm  65 time 7.471s
+material GSNLP  positions  10961296 edges   30302644 win   4624489 loss   6277980 draw     16387 pwin   28343 ploss   14097 max_dtm  71 time 15.283s
+material GSNLL  positions   5509481 edges   15248701 win   2326602 loss   3156305 draw      6873 pwin   13294 ploss    6407 max_dtm  59 time 7.227s
+material GSNNP  positions   4368254 edges   11776207 win   1789365 loss   2552580 draw     11770 pwin    9804 ploss    4735 max_dtm  63 time 5.432s
+material GSNNL  positions   4344080 edges   11725357 win   1779950 loss   2542502 draw      6451 pwin   10294 ploss    4883 max_dtm  74 time 5.558s
+material GSSPP  positions   3974196 edges   11617048 win   1709980 loss   2248879 draw      4566 pwin    6678 ploss    4093 max_dtm  64 time 5.075s
+material GSSLP  positions   7922839 edges   23174440 win   3399728 loss   4487746 draw      8629 pwin   16975 ploss    9761 max_dtm  64 time 11.375s
+material GSSLL  positions   3982673 edges   11654359 win   1708017 loss   2255724 draw      5704 pwin    8452 ploss    4776 max_dtm  65 time 5.319s
+material GSSNP  positions   6231156 edges   17731045 win   2590026 loss   3609279 draw     10266 pwin   13457 ploss    8128 max_dtm  66 time 8.265s
+material GSSNL  positions   6196300 edges   17638192 win   2571003 loss   3592284 draw      9572 pwin   15119 ploss    8322 max_dtm  91 time 8.423s
+material GSSNN  positions   2449893 edges    6774992 win    981687 loss   1455654 draw      1814 pwin    6281 ploss    4457 max_dtm  61 time 2.907s
+material GGLPP  positions   1946751 edges    5381119 win    816238 loss   1120446 draw      3751 pwin    4247 ploss    2069 max_dtm  52 time 2.302s
+material GGLLP  positions   1961404 edges    5430568 win    823261 loss   1128882 draw      2402 pwin    4622 ploss    2237 max_dtm  54 time 2.374s
+material GGNPP  positions   1542792 edges    4162879 win    629105 loss    904092 draw      5107 pwin    2964 ploss    1524 max_dtm  57 time 2.049s
+material GGNLP  positions   3077884 edges    8322403 win   1258035 loss   1804408 draw      5360 pwin    6738 ploss    3343 max_dtm  56 time 4.080s
+material GGNLL  positions   1545996 edges    4184897 win    632768 loss    906315 draw      1469 pwin    3658 ploss    1786 max_dtm  53 time 1.946s

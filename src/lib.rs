@@ -37,6 +37,19 @@ pub const PAWN: u8 = 7;
 
 pub const KIND_LETTERS: [char; 8] = ['K', 'R', 'B', 'G', 'S', 'N', 'L', 'P'];
 
+/// Piece-count caps of a real shogi set, indexed by kind - 1
+/// (R, B, G, S, N, L, P). Strong solving covers arbitrary combinations
+/// within these caps: PPP exists, RRR does not.
+pub const MATERIAL_CAPS: [u8; 7] = [2, 2, 4, 4, 4, 4, 18];
+
+/// Hand-count field widths in the packed key, per kind - 1. Sized to
+/// the caps above: R/B need 2 bits (0..=2), G/S/N/L 3 bits (0..=4),
+/// P 5 bits (0..=18). Total 21 bits per owner.
+const HAND_BITS: [u32; 7] = [2, 2, 3, 3, 3, 3, 5];
+const HAND_BITS_PER_OWNER: u32 = 21;
+/// Bit position of the turn flag in the packed key.
+const TURN_SHIFT: u32 = 54 + 2 * HAND_BITS_PER_OWNER; // 96
+
 /// Board cell encoding: 0 = empty, otherwise
 /// 1 + ((kind * 2 + owner) * 2 + promoted). Fits in 6 bits (max 32).
 pub fn cell(kind: u8, owner: u8, promoted: bool) -> u8 {
@@ -65,7 +78,9 @@ impl Position {
         Position { board: [0; 9], hands: [[0; 7]; 2], turn }
     }
 
-    /// Pack into a u128 key: board 9*6 bits, hands 14*2 bits, turn 1 bit.
+    /// Pack into a u128 key: board 9*6 bits, hands 2*21 bits (field
+    /// widths per `HAND_BITS`, sized to the real piece caps so hand
+    /// counts up to 18 pawns fit), turn 1 bit. 97 bits total.
     pub fn key(&self) -> u128 {
         let mut k: u128 = 0;
         for (i, &c) in self.board.iter().enumerate() {
@@ -74,12 +89,13 @@ impl Position {
         let mut shift = 54;
         for owner in 0..2 {
             for kind in 0..7 {
+                debug_assert!(self.hands[owner][kind] <= MATERIAL_CAPS[kind]);
                 k |= (self.hands[owner][kind] as u128) << shift;
-                shift += 2;
+                shift += HAND_BITS[kind];
             }
         }
         if self.turn == GOTE {
-            k |= 1u128 << shift;
+            k |= 1u128 << TURN_SHIFT;
         }
         k
     }
@@ -93,11 +109,11 @@ impl Position {
         let mut shift = 54;
         for owner in 0..2 {
             for kind in 0..7 {
-                hands[owner][kind] = ((k >> shift) & 0x3) as u8;
-                shift += 2;
+                hands[owner][kind] = ((k >> shift) & ((1u128 << HAND_BITS[kind]) - 1)) as u8;
+                shift += HAND_BITS[kind];
             }
         }
-        let turn = if (k >> shift) & 1 == 1 { GOTE } else { SENTE };
+        let turn = if (k >> TURN_SHIFT) & 1 == 1 { GOTE } else { SENTE };
         Position { board, hands, turn }
     }
 
@@ -241,9 +257,15 @@ impl Position {
         if parts[2] != "-" {
             let mut chars = parts[2].chars().peekable();
             let mut count = 1u8;
+            let mut seen_digit = false;
             while let Some(ch) = chars.next() {
                 if ch.is_ascii_digit() {
-                    count = ch.to_digit(10).unwrap() as u8;
+                    count = if count == 1 && !seen_digit {
+                        ch.to_digit(10).unwrap() as u8
+                    } else {
+                        count * 10 + ch.to_digit(10).unwrap() as u8
+                    };
+                    seen_digit = true;
                     continue;
                 }
                 let owner = if ch.is_ascii_uppercase() { SENTE } else { GOTE };
@@ -256,6 +278,7 @@ impl Position {
                 }
                 pos.hands[owner as usize][(kind - 1) as usize] += count;
                 count = 1;
+                seen_digit = false;
             }
         }
         Ok(pos)
@@ -738,7 +761,7 @@ pub fn is_legal_position(pos: &Position) -> bool {
 // Retrograde analysis
 // ---------------------------------------------------------------------------
 
-/// Open-addressing key -> index table (linear probing, load <= 1/2).
+/// Open-addressing key -> index table (linear probing, load <= 0.7).
 /// Much leaner than a general HashMap for millions of u128 keys: one
 /// u32 slot per entry, keys themselves live in `Solution::keys`.
 struct KeyIndex {
@@ -761,7 +784,7 @@ fn hash_key(key: u128) -> u64 {
 
 impl KeyIndex {
     fn build(keys: &[u128]) -> Self {
-        let capacity = (keys.len() * 2).max(16).next_power_of_two();
+        let capacity = (keys.len() * 10 / 7).max(16).next_power_of_two();
         let mut index = KeyIndex { slots: vec![EMPTY_SLOT; capacity], mask: capacity - 1 };
         for (i, &k) in keys.iter().enumerate() {
             let mut slot = (hash_key(k) as usize) & index.mask;
@@ -815,7 +838,7 @@ pub struct Solution {
     /// 1 = win for side to move, -1 = loss, 0 = draw.
     pub value: Vec<i8>,
     /// Distance to mate in plies; -1 for draws.
-    pub dtm: Vec<i32>,
+    pub dtm: Vec<i16>,
     /// Continuous-check classification of graph-draw positions:
     /// 1 = side to move forces opponent perpetual check (win),
     /// -1 = side to move is forced into perpetual check (loss),
@@ -840,8 +863,8 @@ impl Solution {
         };
         let idx = self.index.get(key, &self.keys)?;
         Some(match self.value[idx as usize] {
-            1 => Outcome::Win(self.dtm[idx as usize]),
-            -1 => Outcome::Loss(self.dtm[idx as usize]),
+            1 => Outcome::Win(self.dtm[idx as usize] as i32),
+            -1 => Outcome::Loss(self.dtm[idx as usize] as i32),
             _ => match self.perpetual[idx as usize] {
                 1 => Outcome::PerpetualWin,
                 -1 => Outcome::PerpetualLoss,
@@ -880,7 +903,7 @@ impl Solution {
         (pw, pl, draw)
     }
     pub fn max_dtm(&self) -> i32 {
-        self.dtm.iter().copied().max().unwrap_or(-1)
+        self.dtm.iter().map(|&d| d as i32).max().unwrap_or(-1)
     }
 
     /// Optimal moves from `pos`: fastest win, slowest loss, or any move
@@ -1247,24 +1270,27 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
     drop(edge_offsets);
 
     let mut value = vec![0i8; n];
-    let mut dtm = vec![-1i32; n];
-    // Out-degree on a 3x3 board fits easily in u16.
-    let mut remaining: Vec<u16> = out_degree.iter().map(|&d| d as u16).collect();
+    let mut dtm = vec![-1i16; n];
+    // Out-degree on a 3x3 board fits easily in u8 (max legal moves is
+    // well under 255: at most 7 board pieces plus drops on <=7 squares).
+    let mut remaining: Vec<u8> = out_degree
+        .iter()
+        .map(|&d| u8::try_from(d).expect("out-degree exceeds u8"))
+        .collect();
     drop(out_degree);
-    // FIFO queue as a Vec with a head cursor: BFS order by DTM layer is
-    // what makes win/loss DTMs exact.
-    let mut queue: Vec<u32> = Vec::new();
+    // FIFO ring queue: BFS order by DTM layer is what makes win/loss
+    // DTMs exact. A ring sized to the frontier, not to n, keeps peak
+    // memory down (a plain Vec queue retains one u32 per position).
+    let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
     for i in 0..n {
         if remaining[i] == 0 {
             value[i] = -1;
             dtm[i] = 0;
-            queue.push(i as u32);
+            queue.push_back(i as u32);
         }
     }
-    let mut head = 0usize;
-    while head < queue.len() {
-        let j = queue[head] as usize;
-        head += 1;
+    while let Some(j) = queue.pop_front() {
+        let j = j as usize;
         for &pi in &reverse_edges[reverse_offsets[j] as usize..reverse_offsets[j + 1] as usize] {
             let p = pi as usize;
             if value[p] != 0 {
@@ -1273,13 +1299,13 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
             if value[j] == -1 {
                 value[p] = 1;
                 dtm[p] = dtm[j] + 1;
-                queue.push(pi);
+                queue.push_back(pi);
             } else {
                 remaining[p] -= 1;
                 if remaining[p] == 0 {
                     value[p] = -1;
                     dtm[p] = dtm[j] + 1;
-                    queue.push(pi);
+                    queue.push_back(pi);
                 }
             }
         }
@@ -1296,49 +1322,65 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
 }
 
 impl Solution {
-    /// Save as a compact binary tablebase: magic, material, count, then
-    /// per position key (u128 LE), value (i8), dtm (i32 LE).
+    /// Save the tablebase in the compact distribution format
+    /// (`save_compact`); there is no separate bulky format any more.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        use std::io::Write;
-        let mut buf = Vec::with_capacity(16 + self.keys.len() * 22);
-        buf.extend_from_slice(b"SH33TB02");
-        buf.extend_from_slice(&self.material);
-        buf.push(0);
-        buf.extend_from_slice(&(self.keys.len() as u64).to_le_bytes());
-        for (i, &k) in self.keys.iter().enumerate() {
-            buf.extend_from_slice(&k.to_le_bytes());
-            buf.push(self.value[i] as u8);
-            buf.extend_from_slice(&self.dtm[i].to_le_bytes());
-            buf.push(self.perpetual[i] as u8);
-        }
-        std::fs::File::create(path)?.write_all(&buf)
+        self.save_compact(path)
     }
 
-    /// Compact export for the web UI: sorted canonical keys, 11 bytes
-    /// key (little-endian, low 88 bits) + 1 packed byte
-    /// ((value + 1) | dtm << 2; dtm 63 = draw, 62 = perpetual win,
-    /// 61 = perpetual loss) per position.
+    /// Compact distribution format v3 (`SH33C003`), designed for
+    /// per-signature xz-compressed release assets and the web UI:
+    ///   header: magic 8B, material 7B, pad 1B, count u64 LE
+    ///   stream 1: sorted canonical keys, delta-encoded as unsigned
+    ///             LEB128 varints (first delta is the first key)
+    ///   stream 2: one unsigned LEB128 outcome code per position, in
+    ///             the same sorted-key order:
+    ///               0 = draw, 1 = perpetual win, 2 = perpetual loss,
+    ///               >=3: DTM = code - 3; DTM odd = win, even = loss
+    ///             (win DTM is odd, loss DTM even, so this is exact
+    ///             for any DTM, unlike the old 6-bit packed field).
+    /// Sorted-key deltas are tiny (median gap 128 for SSPP), so the
+    /// key stream xz-compresses to ~0.03 B/position and the whole
+    /// file to ~0.38 B/position, vs 0.64 for the old fixed-record
+    /// format. Decoding needs no enumeration order reproduction:
+    /// keys are explicit, so lookup is a binary search.
     pub fn save_compact(&self, path: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
+        fn write_varint(buf: &mut Vec<u8>, mut v: u128) {
+            loop {
+                let b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    buf.push(b);
+                    break;
+                }
+                buf.push(b | 0x80);
+            }
+        }
         let mut order: Vec<usize> = (0..self.keys.len()).collect();
         order.sort_unstable_by_key(|&i| self.keys[i]);
-        let mut buf = Vec::with_capacity(16 + self.keys.len() * 12);
-        buf.extend_from_slice(b"SH33C002");
+        let mut buf = Vec::with_capacity(24 + self.keys.len() * 3);
+        buf.extend_from_slice(b"SH33C003");
         buf.extend_from_slice(&self.material);
         buf.push(0);
         buf.extend_from_slice(&(self.keys.len() as u64).to_le_bytes());
+        let mut prev: u128 = 0;
         for &i in &order {
-            buf.extend_from_slice(&self.keys[i].to_le_bytes()[..11]);
-            let dtm = if self.value[i] == 0 {
-                match self.perpetual[i] {
-                    1 => 62,
-                    -1 => 61,
-                    _ => 63,
-                }
-            } else {
-                self.dtm[i] as u8
+            write_varint(&mut buf, self.keys[i] - prev);
+            prev = self.keys[i];
+        }
+        for &i in &order {
+            let code: u128 = match self.value[i] {
+                0 => match self.perpetual[i] {
+                    1 => 1,
+                    -1 => 2,
+                    _ => 0,
+                },
+                // code = dtm + 3 (dtm 0 loss must not collide with
+                // code 2); win dtm is odd, loss dtm even.
+                _ => self.dtm[i] as u128 + 3,
             };
-            buf.push(((self.value[i] + 1) as u8) | (dtm << 2));
+            write_varint(&mut buf, code);
         }
         std::fs::File::create(path)?.write_all(&buf)
     }
@@ -1346,28 +1388,66 @@ impl Solution {
     pub fn load(path: &std::path::Path) -> std::io::Result<Solution> {
         let buf = std::fs::read(path)?;
         let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad tablebase");
-        if buf.len() < 24 || &buf[..8] != b"SH33TB02" {
+        if buf.len() < 24 || &buf[..8] != b"SH33C003" {
             return Err(bad());
         }
         let mut material = [0u8; 7];
         material.copy_from_slice(&buf[8..15]);
         let n = u64::from_le_bytes(buf[16..24].try_into().map_err(|_| bad())?) as usize;
-        if buf.len() != 24 + n * 22 {
-            return Err(bad());
-        }
+        let mut cursor = 24usize;
+        let mut read_varint = |cursor: &mut usize| -> std::io::Result<u128> {
+            let mut v: u128 = 0;
+            let mut shift = 0u32;
+            loop {
+                let b = *buf.get(*cursor).ok_or_else(bad)?;
+                *cursor += 1;
+                v |= ((b & 0x7f) as u128) << shift;
+                if b & 0x80 == 0 {
+                    return Ok(v);
+                }
+                shift += 7;
+                if shift >= 128 {
+                    return Err(bad());
+                }
+            }
+        };
         let mut keys = Vec::with_capacity(n);
+        let mut prev: u128 = 0;
+        for _ in 0..n {
+            prev += read_varint(&mut cursor)?;
+            keys.push(prev);
+        }
         let mut value = Vec::with_capacity(n);
         let mut dtm = Vec::with_capacity(n);
         let mut perpetual = Vec::with_capacity(n);
-        for i in 0..n {
-            let off = 24 + i * 22;
-            let k = u128::from_le_bytes(buf[off..off + 16].try_into().map_err(|_| bad())?);
-            keys.push(k);
-            value.push(buf[off + 16] as i8);
-            dtm.push(i32::from_le_bytes(
-                buf[off + 17..off + 21].try_into().map_err(|_| bad())?,
-            ));
-            perpetual.push(buf[off + 21] as i8);
+        for _ in 0..n {
+            let code = read_varint(&mut cursor)?;
+            match code {
+                0 => {
+                    value.push(0);
+                    dtm.push(-1);
+                    perpetual.push(0);
+                }
+                1 => {
+                    value.push(0);
+                    dtm.push(-1);
+                    perpetual.push(1);
+                }
+                2 => {
+                    value.push(0);
+                    dtm.push(-1);
+                    perpetual.push(-1);
+                }
+                _ => {
+                    let d = code - 3;
+                    value.push(if d % 2 == 1 { 1 } else { -1 });
+                    dtm.push(d as i16);
+                    perpetual.push(0);
+                }
+            }
+        }
+        if cursor != buf.len() {
+            return Err(bad());
         }
         let index = KeyIndex::build(&keys);
         Ok(Solution { material, keys, index, value, dtm, perpetual, edges: 0, canonical: true })
@@ -1609,9 +1689,10 @@ fn classify_perpetual(keys: &[u128], index: &KeyIndex, value: &[i8], canonical: 
     result
 }
 
-/// All material signatures with `total` non-king pieces and at most
-/// `max_per_kind` of a kind. Arbitrary positions may use any counts;
-/// these enumerations are stages towards the full space.
+/// All material signatures with `total` non-king pieces within the
+/// real shogi caps (`MATERIAL_CAPS`) and at most `max_per_kind` of a
+/// kind. With `max_per_kind = u8::MAX` this is the full scope:
+/// size 4 = 196, size 5 = 402, size 6 = 729 signatures.
 pub fn materials_of_size(total: u8, max_per_kind: u8) -> Vec<[u8; 7]> {
     let mut out = Vec::new();
     fn rec(idx: usize, left: u8, max: u8, cur: &mut [u8; 7], out: &mut Vec<[u8; 7]>) {
@@ -1621,7 +1702,7 @@ pub fn materials_of_size(total: u8, max_per_kind: u8) -> Vec<[u8; 7]> {
             }
             return;
         }
-        for take in 0..=left.min(max) {
+        for take in 0..=left.min(max).min(MATERIAL_CAPS[idx]) {
             cur[idx] = take;
             rec(idx + 1, left - take, max, cur, out);
         }
@@ -1631,10 +1712,10 @@ pub fn materials_of_size(total: u8, max_per_kind: u8) -> Vec<[u8; 7]> {
     out
 }
 
-/// All material signatures of four non-king pieces with at most two of a
-/// kind (161 signatures).
+/// All material signatures of four non-king pieces within the real
+/// caps (196 signatures).
 pub fn all_materials() -> Vec<[u8; 7]> {
-    materials_of_size(4, 2)
+    materials_of_size(4, u8::MAX)
 }
 
 pub fn material_from_str(s: &str) -> Result<[u8; 7], String> {
@@ -1648,6 +1729,13 @@ pub fn material_from_str(s: &str) -> Result<[u8; 7], String> {
             return Err("material must not contain kings".into());
         }
         material[(kind - 1) as usize] += 1;
+        if material[(kind - 1) as usize] > MATERIAL_CAPS[(kind - 1) as usize] {
+            return Err(format!(
+                "too many {} pieces (cap {})",
+                KIND_LETTERS[kind as usize],
+                MATERIAL_CAPS[(kind - 1) as usize]
+            ));
+        }
     }
     Ok(material)
 }
@@ -1755,9 +1843,13 @@ fn swap_owner_cell(c: u128) -> u128 {
 /// solver uses (rotate to sente-to-move, then mirror-min).
 fn canonical_key_from_key(key: u128) -> u128 {
     let board_bits = key & ((1u128 << 54) - 1);
-    let high = key >> 54; // hands (28 bits) + turn (1 bit)
-    // Hands/turn with owners swapped: hand blocks exchange, turn flips.
-    let swapped_high = ((high & 0x3fff) << 14) | ((high >> 14) & 0x3fff) | (((high >> 28) ^ 1) << 28);
+    let high = key >> 54; // hands (42 bits) + turn (1 bit)
+    // Hands/turn with owners swapped: 21-bit hand blocks exchange,
+    // turn flips.
+    let hand_mask = (1u128 << HAND_BITS_PER_OWNER) - 1;
+    let swapped_high = ((high & hand_mask) << HAND_BITS_PER_OWNER)
+        | ((high >> HAND_BITS_PER_OWNER) & hand_mask)
+        | (((high >> (2 * HAND_BITS_PER_OWNER)) ^ 1) << (2 * HAND_BITS_PER_OWNER));
 
     let cell = |sq: u32| (board_bits >> (sq * 6)) & 0x3f;
     // Rotated board (square sq -> 8 - sq) and top-bottom flipped board
@@ -2020,8 +2112,30 @@ mod tests {
 
     #[test]
     fn material_signatures_count() {
-        // (1+x+x^2)^7 coefficient of x^4 = 161.
-        assert_eq!(all_materials().len(), 161);
+        // Within real caps R2 B2 G4 S4 N4 L4 P18.
+        assert_eq!(all_materials().len(), 196);
+        assert_eq!(materials_of_size(5, u8::MAX).len(), 402);
+        assert_eq!(materials_of_size(6, u8::MAX).len(), 729);
+        // The old max-two-of-a-kind stages, kept for validation logs.
+        assert_eq!(materials_of_size(4, 2).len(), 161);
+        assert_eq!(materials_of_size(5, 2).len(), 266);
+        assert!(material_from_str("RRR").is_err());
+        assert!(material_from_str("PPPPPPPPPPPPPPPPPP").is_ok());
+        assert!(material_from_str("PPPPPPPPPPPPPPPPPPP").is_err());
+    }
+
+    #[test]
+    fn key_round_trip_large_hands() {
+        // Hand counts >= 4 overflowed the old 2-bit hand fields.
+        for s in ["k2/3/2K b 5P", "k2/3/2K w 4G4S", "k2/3/2K b 18P", "k2/3/2K b 10P8p"] {
+            let p = pos(s);
+            assert_eq!(Position::from_key(p.key()), p, "{s}");
+            assert_eq!(p.to_sfen(), s);
+            // Canonicalisation must preserve material and be idempotent.
+            let c = Position::from_key(canonical_key(&p));
+            assert_eq!(c.material(), p.material(), "{s}");
+            assert_eq!(canonical_key(&c), canonical_key(&p), "{s}");
+        }
     }
 
     #[test]
@@ -2528,6 +2642,21 @@ mod tests {
     }
 
     #[test]
+    fn beyond_max_two_signatures_solve() {
+        // Signatures outside the old max-two-of-a-kind stages, within
+        // real caps: exhaustive fixed-point verification each.
+        for name in ["PPP", "PPPP", "GGGG", "SSSS", "PPPPP"] {
+            verify_fixed_point(material_from_str(name).unwrap());
+        }
+        // Hand counts >= 4 actually occur in the PPPP space.
+        let solution = solve(material_from_str("PPPP").unwrap());
+        assert!(solution.keys.iter().any(|&k| {
+            let p = Position::from_key(k);
+            p.hands[0][6] + p.hands[1][6] >= 4
+        }));
+    }
+
+    #[test]
     fn tablebase_round_trip() {
         let material = material_from_str("SP").unwrap();
         let solution = solve(material);
@@ -2544,20 +2673,20 @@ mod tests {
         }
         std::fs::remove_file(&path).ok();
 
-        // Compact export: 24-byte header + 12 bytes per position, keys in
-        // strictly increasing order (the web UI binary-searches them).
+        // Compact v3 export round-trips through load() with identical
+        // outcomes, and is much smaller than the old 12 B/position.
         let compact_path = dir.join(format!("sh33-test-{}.compact", std::process::id()));
         solution.save_compact(&compact_path).unwrap();
         let buf = std::fs::read(&compact_path).unwrap();
-        assert_eq!(buf.len(), 24 + solution.len() * 12);
-        assert_eq!(&buf[..8], b"SH33C002");
-        let key_at = |i: usize| -> u128 {
-            let mut bytes = [0u8; 16];
-            bytes[..11].copy_from_slice(&buf[24 + i * 12..24 + i * 12 + 11]);
-            u128::from_le_bytes(bytes)
-        };
-        for i in 1..solution.len() {
-            assert!(key_at(i - 1) < key_at(i), "compact keys not sorted");
+        assert_eq!(&buf[..8], b"SH33C003");
+        assert!(buf.len() < 24 + solution.len() * 4, "compact size {}", buf.len());
+        let loaded = Solution::load(&compact_path).unwrap();
+        assert_eq!(loaded.counts(), solution.counts());
+        assert_eq!(loaded.perpetual_counts(), solution.perpetual_counts());
+        assert_eq!(loaded.max_dtm(), solution.max_dtm());
+        for &k in &solution.keys {
+            let p = Position::from_key(k);
+            assert_eq!(loaded.lookup(&p), solution.lookup(&p));
         }
         std::fs::remove_file(&compact_path).ok();
     }

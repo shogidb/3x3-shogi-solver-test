@@ -123,14 +123,14 @@ fn main() {
                     .iter()
                     .zip(&solution.dtm)
                     .filter(|(&v, _)| v == want)
-                    .map(|(_, &d)| d)
+                    .map(|(_, &d)| d as i32)
                     .max()
                     .unwrap_or(-1);
                 let examples: Vec<String> = solution
                     .keys
                     .iter()
                     .enumerate()
-                    .filter(|(i, _)| solution.value[*i] == want && solution.dtm[*i] == max_dtm)
+                    .filter(|(i, _)| solution.value[*i] == want && solution.dtm[*i] as i32 == max_dtm)
                     .take(5)
                     .map(|(_, &k)| {
                         let pos = Position::from_key(k);
@@ -147,7 +147,7 @@ fn main() {
         }
         Some("all") => {
             // Solve every signature of a given size (default four
-            // non-king pieces, at most two of a kind) sequentially: each
+            // non-king pieces, within real shogi caps) sequentially: each
             // solve parallelises edge generation internally, and running
             // solves in parallel as well would multiply memory. With a
             // log path, signatures already recorded there are skipped and
@@ -163,7 +163,7 @@ fn main() {
                 },
                 None => (4, None),
             };
-            let materials = materials_of_size(size, 2);
+            let materials = materials_of_size(size, u8::MAX);
             let mut done: std::collections::HashSet<String> = Default::default();
             if let Some(path) = log_path {
                 if let Ok(existing) = std::fs::read_to_string(path) {

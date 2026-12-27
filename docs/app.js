@@ -249,11 +249,14 @@ function moveToUsi(mv) {
 function positionKey(pos) {
   let k = 0n;
   pos.board.forEach((c, i) => { k |= BigInt(c) << BigInt(i * 6); });
+  // Hand field widths sized to real piece caps R2 B2 G4 S4 N4 L4 P18,
+  // matching the Rust solver's packed key (97 bits).
+  const HAND_BITS = [2n, 2n, 3n, 3n, 3n, 3n, 5n];
   let shift = 54n;
   for (const owner of [0, 1]) {
     for (let kind = 0; kind < 7; kind++) {
       k |= BigInt(pos.hands[owner][kind]) << shift;
-      shift += 2n;
+      shift += HAND_BITS[kind];
     }
   }
   if (pos.turn === GOTE) k |= 1n << shift;
@@ -290,39 +293,53 @@ function canonicalKey(pos) {
   return best;
 }
 
-// Tablebase: header 24 bytes, then 12 bytes/position sorted by key.
+// Tablebase v3 (SH33C003): header 24 bytes, then delta-varint sorted
+// canonical keys, then one varint outcome code per position:
+// 0 draw, 1 perpetual win, 2 perpetual loss, >=3 DTM = code - 3
+// (odd = win, even = loss). Matches the Rust solver.
 let table = null;
+function decodeTable(buf) {
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const n = Number(view.getBigUint64(16, true));
+  let cursor = 24;
+  const readVarint = () => {
+    let v = 0n;
+    let shift = 0n;
+    for (;;) {
+      const b = buf[cursor++];
+      v |= BigInt(b & 0x7f) << shift;
+      if (!(b & 0x80)) return v;
+      shift += 7n;
+    }
+  };
+  const keys = new Array(n);
+  let prev = 0n;
+  for (let i = 0; i < n; i++) {
+    prev += readVarint();
+    keys[i] = prev;
+  }
+  table = new Map();
+  for (let i = 0; i < n; i++) table.set(keys[i], Number(readVarint()));
+  return n;
+}
 async function loadTable() {
   const res = await fetch("sspp.tb");
   if (!res.ok) throw new Error("tablebase fetch failed");
-  const buf = new Uint8Array(await res.arrayBuffer());
-  const view = new DataView(buf.buffer);
-  const n = Number(view.getBigUint64(16, true));
-  table = new Map();
-  for (let i = 0; i < n; i++) {
-    const off = 24 + i * 12;
-    let key = 0n;
-    for (let b = 10; b >= 0; b--) key = (key << 8n) | BigInt(buf[off + b]);
-    table.set(key, buf[off + 11]);
-  }
-  return n;
+  return decodeTable(new Uint8Array(await res.arrayBuffer()));
 }
 function lookup(pos) {
   if (!table) return null;
-  const packed = table.get(canonicalKey(pos));
-  if (packed === undefined) return null;
-  const value = (packed & 3) - 1;
-  const dtm = packed >> 2;
-  if (value === 0) {
-    if (dtm === 62) return { outcome: "perpetual-win", dtm: null };
-    if (dtm === 61) return { outcome: "perpetual-loss", dtm: null };
-    return { outcome: "draw", dtm: null };
-  }
-  return { outcome: value === 1 ? "win" : "loss", dtm };
+  const code = table.get(canonicalKey(pos));
+  if (code === undefined) return null;
+  if (code === 0) return { outcome: "draw", dtm: null };
+  if (code === 1) return { outcome: "perpetual-win", dtm: null };
+  if (code === 2) return { outcome: "perpetual-loss", dtm: null };
+  const dtm = code - 3;
+  return { outcome: dtm % 2 === 1 ? "win" : "loss", dtm };
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { parseSfen, toSfen, legalMoves, apply, moveToUsi, canonicalKey, inCheck };
+  module.exports = { parseSfen, toSfen, legalMoves, apply, moveToUsi, canonicalKey, inCheck, decodeTable, lookup };
 }
 
 // ---- UI ----

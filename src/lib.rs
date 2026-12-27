@@ -1080,14 +1080,21 @@ pub fn solve(material: [u8; 7]) -> Solution {
     solve_canonical(material, true)
 }
 
-/// Solve with optional mirror-symmetry canonicalisation. With
-/// canonicalisation, only the smaller of each mirror pair of keys is
+/// Solve with optional symmetry-group canonicalisation. With
+/// canonicalisation, only the smallest key of each symmetry orbit is
 /// stored; successors are mapped to their canonical representative.
-/// Outcomes and DTM are mirror-invariant, so results are identical.
+/// Outcomes and DTM are group-invariant, so results are identical.
+/// Enumeration prunes mirror-non-canonical boards first (the orbit
+/// minimum always survives that prune: it is <= its own mirror image,
+/// which shares its hands and turn, so its board is mirror-canonical),
+/// then retains only full-group canonical keys.
 pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
     let timing = std::env::var_os("SH33_TIMING").is_some();
     let t0 = std::time::Instant::now();
-    let keys = enumerate_positions_canonical(material, canonical);
+    let mut keys = enumerate_positions_canonical(material, canonical);
+    if canonical {
+        keys.retain(|&k| k == canonical_key_from_key(k));
+    }
     if timing {
         eprintln!("[timing] enumerate {} positions: {:.3}s", keys.len(), t0.elapsed().as_secs_f64());
     }
@@ -1433,18 +1440,57 @@ fn mirror_board_bits(board_bits: u128) -> u128 {
     mirrored
 }
 
-fn canonical_key_from_key(key: u128) -> u128 {
-    let board_bits = key & ((1u128 << 54) - 1);
-    let mirrored = mirror_board_bits(board_bits);
-    if mirrored < board_bits {
-        (key & !((1u128 << 54) - 1)) | mirrored
+/// Swap the owner of a board cell (empty stays empty). The owner is
+/// bit 1 of (cell - 1) in the cell encoding.
+fn swap_owner_cell(c: u128) -> u128 {
+    if c == 0 {
+        0
     } else {
-        key
+        1 + ((c - 1) ^ 2)
     }
 }
 
-/// Canonical key under left-right mirror symmetry. Outcomes are
-/// mirror-invariant (tested exhaustively against the full solve).
+/// Canonical key under the full symmetry group of the game, which has
+/// four elements:
+///   identity,
+///   left-right mirror (owners and turn unchanged),
+///   180-degree rotation with owners, hands and turn swapped,
+///   top-bottom flip with owners, hands and turn swapped
+///   (the composition of the previous two).
+/// All four preserve legality (promotion zones, dead squares, nifu and
+/// uchifuzume map onto themselves) and the outcome/DTM for the side to
+/// move, so storing only the smallest key of each orbit quarters the
+/// space. This is the same normalisation the dobutsu-shogi strong
+/// solver uses (rotate to sente-to-move, then mirror-min).
+fn canonical_key_from_key(key: u128) -> u128 {
+    let board_bits = key & ((1u128 << 54) - 1);
+    let high = key >> 54; // hands (28 bits) + turn (1 bit)
+    // Hands/turn with owners swapped: hand blocks exchange, turn flips.
+    let swapped_high = ((high & 0x3fff) << 14) | ((high >> 14) & 0x3fff) | (((high >> 28) ^ 1) << 28);
+
+    let cell = |sq: u32| (board_bits >> (sq * 6)) & 0x3f;
+    // Rotated board (square sq -> 8 - sq) and top-bottom flipped board
+    // (rank r -> 2 - r), both with owners swapped.
+    let mut rotated: u128 = 0;
+    let mut flipped: u128 = 0;
+    for sq in 0..9u32 {
+        let c = swap_owner_cell(cell(sq));
+        if c != 0 {
+            rotated |= c << ((8 - sq) * 6);
+            let rank = sq / 3;
+            let file = sq % 3;
+            flipped |= c << (((2 - rank) * 3 + file) * 6);
+        }
+    }
+    let mirror_candidate = (high << 54) | mirror_board_bits(board_bits);
+    let rotated_candidate = (swapped_high << 54) | rotated;
+    let flipped_candidate = (swapped_high << 54) | flipped;
+    key.min(mirror_candidate).min(rotated_candidate).min(flipped_candidate)
+}
+
+/// Canonical key under the symmetry group (see
+/// `canonical_key_from_key`). Outcomes are group-invariant (tested
+/// exhaustively against the full solve).
 pub fn canonical_key(pos: &Position) -> u128 {
     canonical_key_from_key(pos.key())
 }
@@ -1458,6 +1504,32 @@ pub fn mirror(pos: &Position) -> Position {
         }
     }
     Position { board, hands: pos.hands, turn: pos.turn }
+}
+
+fn swap_owner(c: u8) -> u8 {
+    swap_owner_cell(c as u128) as u8
+}
+
+/// Rotate 180 degrees and swap owners, hands and turn: sente and gote
+/// exchange roles. Outcome for the side to move must be equal.
+pub fn rotate_swap(pos: &Position) -> Position {
+    let mut board = [0u8; 9];
+    for sq in 0..9 {
+        board[8 - sq] = swap_owner(pos.board[sq]);
+    }
+    Position { board, hands: [pos.hands[1], pos.hands[0]], turn: 1 - pos.turn }
+}
+
+/// Flip top-bottom and swap owners, hands and turn (mirror composed
+/// with `rotate_swap`). Outcome for the side to move must be equal.
+pub fn flip_swap(pos: &Position) -> Position {
+    let mut board = [0u8; 9];
+    for rank in 0..3 {
+        for file in 0..3 {
+            board[(2 - rank) * 3 + file] = swap_owner(pos.board[rank * 3 + file]);
+        }
+    }
+    Position { board, hands: [pos.hands[1], pos.hands[0]], turn: 1 - pos.turn }
 }
 
 #[cfg(test)]
@@ -1809,14 +1881,16 @@ mod tests {
 
     #[test]
     fn canonical_matches_full_solve() {
-        // Mirror canonicalisation must not change any outcome: solve with
-        // and without it and compare over every full-space position.
+        // Symmetry-group canonicalisation must not change any outcome:
+        // solve with and without it and compare over every full-space
+        // position, and check every group transform preserves the
+        // canonical key, legality, material and outcome.
         for name in ["SP", "GP", "SSP", "RBP"] {
             let material = material_from_str(name).unwrap();
             let canonical = solve_canonical(material, true);
             let full = solve_canonical(material, false);
             assert!(canonical.len() <= full.len());
-            assert!(canonical.len() * 2 >= full.len(), "canonicalisation merged too much");
+            assert!(canonical.len() * 4 >= full.len(), "canonicalisation merged too much");
             for &k in &canonical.keys {
                 assert_eq!(k, canonical_key(&Position::from_key(k)), "non-canonical key stored");
             }
@@ -1828,12 +1902,20 @@ mod tests {
                     "canonical outcome differs at {}",
                     p.to_sfen()
                 );
-                assert_eq!(
-                    canonical.lookup(&p),
-                    canonical.lookup(&mirror(&p)),
-                    "mirror outcome differs at {}",
-                    p.to_sfen()
-                );
+                for transformed in [mirror(&p), rotate_swap(&p), flip_swap(&p)] {
+                    assert!(is_legal_position(&transformed), "transform illegal");
+                    assert_eq!(transformed.material(), material);
+                    assert_eq!(canonical_key(&transformed), canonical_key(&p));
+                    assert_eq!(
+                        canonical.lookup(&p),
+                        canonical.lookup(&transformed),
+                        "symmetry outcome differs at {}",
+                        p.to_sfen()
+                    );
+                    // Transforms are involutions.
+                    assert_eq!(rotate_swap(&rotate_swap(&p)), p);
+                    assert_eq!(flip_swap(&flip_swap(&p)), p);
+                }
             }
         }
     }

@@ -313,7 +313,11 @@ function lookup(pos) {
   if (packed === undefined) return null;
   const value = (packed & 3) - 1;
   const dtm = packed >> 2;
-  if (value === 0) return { outcome: "draw", dtm: null };
+  if (value === 0) {
+    if (dtm === 62) return { outcome: "perpetual-win", dtm: null };
+    if (dtm === 61) return { outcome: "perpetual-loss", dtm: null };
+    return { outcome: "draw", dtm: null };
+  }
   return { outcome: value === 1 ? "win" : "loss", dtm };
 }
 
@@ -331,6 +335,10 @@ if (typeof document !== "undefined") {
   function outcomeText(pos, result) {
     if (!result) return "outside the SSPP subspace (not 2 pawns + 2 silvers + 2 kings)";
     if (result.outcome === "draw") return "draw (repetition)";
+    if (result.outcome === "perpetual-win" || result.outcome === "perpetual-loss") {
+      const winner = result.outcome === "perpetual-win" ? pos.turn : 1 - pos.turn;
+      return `${winner === SENTE ? "sente" : "gote"} wins by continuous-check repetition`;
+    }
     const winner = result.outcome === "win" ? pos.turn : 1 - pos.turn;
     return `${winner === SENTE ? "sente" : "gote"} wins in ${result.dtm} plies`;
   }
@@ -382,7 +390,9 @@ if (typeof document !== "undefined") {
         const optimal =
           (result.outcome === "win" && nextResult.outcome === "loss" && nextResult.dtm === result.dtm - 1) ||
           (result.outcome === "loss" && nextResult.outcome === "win" && nextResult.dtm === result.dtm - 1) ||
-          (result.outcome === "draw" && nextResult.outcome === "draw");
+          (result.outcome === "draw" && nextResult.outcome === "draw") ||
+          (result.outcome === "perpetual-win" && nextResult.outcome === "perpetual-loss") ||
+          (result.outcome === "perpetual-loss" && nextResult.outcome === "perpetual-win");
         if (optimal) btn.className = "optimal";
       }
       btn.onclick = () => { history.push(current); current = next; render(); };

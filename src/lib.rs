@@ -794,8 +794,18 @@ pub enum Outcome {
     Win(i32),
     /// Side to move loses; value is DTM in plies.
     Loss(i32),
-    /// Draw under optimal play (repetition / sennichite territory).
+    /// Draw under optimal play (sennichite), with the continuous-check
+    /// rule applied: neither side can force mate, and neither side can
+    /// force the other into perpetual check.
     Draw,
+    /// Side to move wins because the opponent can be forced into
+    /// continuous-check repetition (連続王手の千日手): every move the
+    /// opponent can make to avoid mate gives check, forever, while the
+    /// side to move can play non-checking moves infinitely often.
+    PerpetualWin,
+    /// Side to move loses by being forced into continuous-check
+    /// repetition (see `PerpetualWin`).
+    PerpetualLoss,
 }
 
 pub struct Solution {
@@ -806,6 +816,11 @@ pub struct Solution {
     pub value: Vec<i8>,
     /// Distance to mate in plies; -1 for draws.
     pub dtm: Vec<i32>,
+    /// Continuous-check classification of graph-draw positions:
+    /// 1 = side to move forces opponent perpetual check (win),
+    /// -1 = side to move is forced into perpetual check (loss),
+    /// 0 = genuine draw. Meaningless (0) for mate win/loss positions.
+    pub perpetual: Vec<i8>,
     pub edges: usize,
     pub canonical: bool,
 }
@@ -827,7 +842,11 @@ impl Solution {
         Some(match self.value[idx as usize] {
             1 => Outcome::Win(self.dtm[idx as usize]),
             -1 => Outcome::Loss(self.dtm[idx as usize]),
-            _ => Outcome::Draw,
+            _ => match self.perpetual[idx as usize] {
+                1 => Outcome::PerpetualWin,
+                -1 => Outcome::PerpetualLoss,
+                _ => Outcome::Draw,
+            },
         })
     }
     pub fn counts(&self) -> (usize, usize, usize) {
@@ -842,6 +861,23 @@ impl Solution {
             }
         }
         (win, loss, draw)
+    }
+    /// (perpetual win, perpetual loss, genuine draw) counts among the
+    /// graph-draw positions, for the side to move.
+    pub fn perpetual_counts(&self) -> (usize, usize, usize) {
+        let mut pw = 0;
+        let mut pl = 0;
+        let mut draw = 0;
+        for (i, &v) in self.value.iter().enumerate() {
+            if v == 0 {
+                match self.perpetual[i] {
+                    1 => pw += 1,
+                    -1 => pl += 1,
+                    _ => draw += 1,
+                }
+            }
+        }
+        (pw, pl, draw)
     }
     pub fn max_dtm(&self) -> i32 {
         self.dtm.iter().copied().max().unwrap_or(-1)
@@ -862,6 +898,10 @@ impl Solution {
                     (Outcome::Win(d), Some(Outcome::Loss(nd))) => nd == d - 1,
                     (Outcome::Loss(d), Some(Outcome::Win(nd))) => nd == d - 1,
                     (Outcome::Draw, Some(Outcome::Draw)) => true,
+                    (Outcome::PerpetualWin, Some(Outcome::PerpetualLoss)) => true,
+                    // No move avoids the forced perpetual check; any move
+                    // that does not lose by mate sooner is equally optimal.
+                    (Outcome::PerpetualLoss, Some(Outcome::PerpetualWin)) => true,
                     _ => false,
                 }
             })
@@ -1070,12 +1110,12 @@ fn distribute_hands(
 /// or stalemated — in shogi having no move loses) are losses with DTM 0.
 /// Positions not resolved by propagation are draws: neither side can force
 /// mate, and optimal play cycles forever, which in an actual game ends by
-/// sennichite (fourfold repetition). Continuous-check repetition is a loss
-/// for the checking side in a real game; that is a property of the game
-/// history, not of a single position, so it is adjudicated separately by
-/// `adjudicate_repetition`. A player who can only avoid losing by checking
-/// forever therefore does not gain a draw in a real game even though the
-/// position is a graph-theoretic draw; see README.
+/// sennichite (fourfold repetition). Continuous-check repetition
+/// (連続王手の千日手) is a loss for the checking side, so graph draws are
+/// further classified by `classify_perpetual`: a player who can only
+/// avoid mate by checking forever loses, and a player who can force
+/// that on the opponent wins. `adjudicate_repetition` adjudicates an
+/// actual game history.
 pub fn solve(material: [u8; 7]) -> Solution {
     solve_canonical(material, true)
 }
@@ -1248,7 +1288,11 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
     if timing {
         eprintln!("[timing] retrograde done: {:.3}s", t0.elapsed().as_secs_f64());
     }
-    Solution { material, keys, index, value, dtm, edges: total_edges, canonical }
+    let perpetual = classify_perpetual(&keys, &index, &value, canonical);
+    if timing {
+        eprintln!("[timing] perpetual classification done: {:.3}s", t0.elapsed().as_secs_f64());
+    }
+    Solution { material, keys, index, value, dtm, perpetual, edges: total_edges, canonical }
 }
 
 impl Solution {
@@ -1256,8 +1300,8 @@ impl Solution {
     /// per position key (u128 LE), value (i8), dtm (i32 LE).
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
-        let mut buf = Vec::with_capacity(16 + self.keys.len() * 21);
-        buf.extend_from_slice(b"SH33TB01");
+        let mut buf = Vec::with_capacity(16 + self.keys.len() * 22);
+        buf.extend_from_slice(b"SH33TB02");
         buf.extend_from_slice(&self.material);
         buf.push(0);
         buf.extend_from_slice(&(self.keys.len() as u64).to_le_bytes());
@@ -1265,25 +1309,35 @@ impl Solution {
             buf.extend_from_slice(&k.to_le_bytes());
             buf.push(self.value[i] as u8);
             buf.extend_from_slice(&self.dtm[i].to_le_bytes());
+            buf.push(self.perpetual[i] as u8);
         }
         std::fs::File::create(path)?.write_all(&buf)
     }
 
     /// Compact export for the web UI: sorted canonical keys, 11 bytes
     /// key (little-endian, low 88 bits) + 1 packed byte
-    /// ((value + 1) | dtm << 2; dtm 63 means draw) per position.
+    /// ((value + 1) | dtm << 2; dtm 63 = draw, 62 = perpetual win,
+    /// 61 = perpetual loss) per position.
     pub fn save_compact(&self, path: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
         let mut order: Vec<usize> = (0..self.keys.len()).collect();
         order.sort_unstable_by_key(|&i| self.keys[i]);
         let mut buf = Vec::with_capacity(16 + self.keys.len() * 12);
-        buf.extend_from_slice(b"SH33C001");
+        buf.extend_from_slice(b"SH33C002");
         buf.extend_from_slice(&self.material);
         buf.push(0);
         buf.extend_from_slice(&(self.keys.len() as u64).to_le_bytes());
         for &i in &order {
             buf.extend_from_slice(&self.keys[i].to_le_bytes()[..11]);
-            let dtm = if self.value[i] == 0 { 63 } else { self.dtm[i] as u8 };
+            let dtm = if self.value[i] == 0 {
+                match self.perpetual[i] {
+                    1 => 62,
+                    -1 => 61,
+                    _ => 63,
+                }
+            } else {
+                self.dtm[i] as u8
+            };
             buf.push(((self.value[i] + 1) as u8) | (dtm << 2));
         }
         std::fs::File::create(path)?.write_all(&buf)
@@ -1292,30 +1346,265 @@ impl Solution {
     pub fn load(path: &std::path::Path) -> std::io::Result<Solution> {
         let buf = std::fs::read(path)?;
         let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad tablebase");
-        if buf.len() < 24 || &buf[..8] != b"SH33TB01" {
+        if buf.len() < 24 || &buf[..8] != b"SH33TB02" {
             return Err(bad());
         }
         let mut material = [0u8; 7];
         material.copy_from_slice(&buf[8..15]);
         let n = u64::from_le_bytes(buf[16..24].try_into().map_err(|_| bad())?) as usize;
-        if buf.len() != 24 + n * 21 {
+        if buf.len() != 24 + n * 22 {
             return Err(bad());
         }
         let mut keys = Vec::with_capacity(n);
         let mut value = Vec::with_capacity(n);
         let mut dtm = Vec::with_capacity(n);
+        let mut perpetual = Vec::with_capacity(n);
         for i in 0..n {
-            let off = 24 + i * 21;
+            let off = 24 + i * 22;
             let k = u128::from_le_bytes(buf[off..off + 16].try_into().map_err(|_| bad())?);
             keys.push(k);
             value.push(buf[off + 16] as i8);
             dtm.push(i32::from_le_bytes(
                 buf[off + 17..off + 21].try_into().map_err(|_| bad())?,
             ));
+            perpetual.push(buf[off + 21] as i8);
         }
         let index = KeyIndex::build(&keys);
-        Ok(Solution { material, keys, index, value, dtm, edges: 0, canonical: true })
+        Ok(Solution { material, keys, index, value, dtm, perpetual, edges: 0, canonical: true })
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Continuous-check (perpetual check) classification of graph draws.
+//
+// Retrograde analysis resolves mate wins/losses; the residual positions
+// are draws under plain repetition. The continuous-check rule refines
+// them: in an infinite play, a player whose moves eventually are always
+// checks (while the opponent plays non-checking moves infinitely often)
+// loses by 連続王手の千日手, because some position then repeats fourfold
+// with every move of theirs in the cycle giving check. Conversely a
+// player who can force that on the opponent, while themselves playing
+// non-checking moves infinitely often, wins.
+//
+// Formally this is a parity game on the draw subgraph (optimal play
+// never leaves it: moves out of it lose by mate, and no move from a draw
+// reaches a mate loss). For "sente wins by perpetual check", label each
+// move with a priority: gote non-checking move = 1, sente non-checking
+// move = 2, checking move = 3. Sente's objective (gote non-checks only
+// finitely often AND sente non-checks infinitely often) is exactly
+// "minimum priority occurring infinitely often is even". Symmetrically
+// for gote. The two winning regions are disjoint (each requires the
+// winner's non-checks infinitely often and the loser's only finitely
+// often); the remainder is a genuine draw. Both players checking
+// forever would need an all-check cycle; the classification leaves any
+// such position a draw, and none is known to exist in shogi.
+// ---------------------------------------------------------------------------
+
+struct ParityGame {
+    /// 0 = even player (objective: min priority i.o. is even), 1 = odd.
+    owner: Vec<u8>,
+    priority: Vec<u8>,
+    succ: Vec<Vec<u32>>,
+    pred: Vec<Vec<u32>>,
+}
+
+impl ParityGame {
+    fn attractor(&self, target: &[bool], player: u8, allowed: &[bool]) -> Vec<bool> {
+        let n = self.owner.len();
+        let mut att = vec![false; n];
+        let mut outdeg = vec![0u32; n];
+        for i in 0..n {
+            if allowed[i] {
+                outdeg[i] = self.succ[i].iter().filter(|&&j| allowed[j as usize]).count() as u32;
+            }
+        }
+        let mut stack: Vec<u32> = Vec::new();
+        for i in 0..n {
+            if allowed[i] && target[i] {
+                att[i] = true;
+                stack.push(i as u32);
+            }
+        }
+        while let Some(v) = stack.pop() {
+            for &u in &self.pred[v as usize] {
+                let u = u as usize;
+                if !allowed[u] || att[u] {
+                    continue;
+                }
+                if self.owner[u] == player {
+                    att[u] = true;
+                    stack.push(u as u32);
+                } else {
+                    outdeg[u] -= 1;
+                    if outdeg[u] == 0 {
+                        att[u] = true;
+                        stack.push(u as u32);
+                    }
+                }
+            }
+        }
+        att
+    }
+
+    /// Zielonka's recursive algorithm. Returns (even wins, odd wins).
+    fn solve(&self, allowed: &[bool]) -> (Vec<bool>, Vec<bool>) {
+        let n = self.owner.len();
+        let mut pmin = u8::MAX;
+        for i in 0..n {
+            if allowed[i] {
+                pmin = pmin.min(self.priority[i]);
+            }
+        }
+        if pmin == u8::MAX {
+            return (vec![false; n], vec![false; n]);
+        }
+        let player = if pmin % 2 == 0 { 0 } else { 1 };
+        let target: Vec<bool> = (0..n).map(|i| allowed[i] && self.priority[i] == pmin).collect();
+        let att = self.attractor(&target, player, allowed);
+        let sub: Vec<bool> = (0..n).map(|i| allowed[i] && !att[i]).collect();
+        let (w_even, w_odd) = self.solve(&sub);
+        let opp_wins = if player == 0 { &w_odd } else { &w_even };
+        if !opp_wins.iter().any(|&b| b) {
+            let mut w_even = w_even;
+            let mut w_odd = w_odd;
+            for i in 0..n {
+                if att[i] {
+                    if player == 0 {
+                        w_even[i] = true;
+                    } else {
+                        w_odd[i] = true;
+                    }
+                }
+            }
+            return (w_even, w_odd);
+        }
+        let att_opp = self.attractor(opp_wins, 1 - player, allowed);
+        let sub2: Vec<bool> = (0..n).map(|i| allowed[i] && !att_opp[i]).collect();
+        let (mut w_even, mut w_odd) = self.solve(&sub2);
+        for i in 0..n {
+            if att_opp[i] {
+                if player == 0 {
+                    w_odd[i] = true;
+                } else {
+                    w_even[i] = true;
+                }
+            }
+        }
+        (w_even, w_odd)
+    }
+}
+
+/// Classify graph-draw positions by the continuous-check rule.
+/// Returns one byte per stored key (see `Solution::perpetual`).
+fn classify_perpetual(keys: &[u128], index: &KeyIndex, value: &[i8], canonical: bool) -> Vec<i8> {
+    let mut result = vec![0i8; keys.len()];
+    // Expand draw orbits to full positions: the parity objective is
+    // about absolute players (sente/gote), which canonicalisation by
+    // colour swap would confuse.
+    let mut positions: Vec<Position> = Vec::new();
+    let mut pos_index: std::collections::HashMap<u128, u32> = std::collections::HashMap::new();
+    for (i, &k) in keys.iter().enumerate() {
+        if value[i] != 0 {
+            continue;
+        }
+        let p = Position::from_key(k);
+        let orbit = if canonical {
+            vec![p, mirror(&p), rotate_swap(&p), flip_swap(&p)]
+        } else {
+            vec![p]
+        };
+        for q in orbit {
+            let qk = q.key();
+            if !pos_index.contains_key(&qk) {
+                pos_index.insert(qk, positions.len() as u32);
+                positions.push(q);
+            }
+        }
+    }
+    if positions.is_empty() {
+        return result;
+    }
+    // Draw-subgraph edges with check flags.
+    let n = positions.len();
+    let mut edges: Vec<Vec<(u32, bool)>> = Vec::with_capacity(n);
+    for p in &positions {
+        let mut lst = Vec::new();
+        for mv in legal_moves(p) {
+            let next = apply(p, mv);
+            let nkey = if canonical { canonical_key(&next) } else { next.key() };
+            if let Some(j) = index.get(nkey, keys) {
+                if value[j as usize] == 0 {
+                    let succ = pos_index[&next.key()];
+                    let gives_check = in_check(&next, next.turn);
+                    if !lst.contains(&(succ, gives_check)) {
+                        lst.push((succ, gives_check));
+                    }
+                }
+            }
+        }
+        edges.push(lst);
+    }
+    // Solve the parity game for each winner. Edge priorities are
+    // realised with edge-nodes between positions.
+    let mut winner_regions: [Vec<bool>; 2] = [vec![false; n], vec![false; n]];
+    for winner in [SENTE, GOTE] {
+        let m: usize = edges.iter().map(|e| e.len()).sum();
+        let total = n + m;
+        let mut owner = vec![0u8; total];
+        let mut priority = vec![3u8; total];
+        let mut succ: Vec<Vec<u32>> = vec![Vec::new(); total];
+        for (i, p) in positions.iter().enumerate() {
+            owner[i] = if p.turn == winner { 0 } else { 1 };
+        }
+        let mut ei = n;
+        for (i, p) in positions.iter().enumerate() {
+            for &(j, gives_check) in &edges[i] {
+                owner[ei] = if p.turn == winner { 1 } else { 0 };
+                priority[ei] = if gives_check {
+                    3
+                } else if p.turn == winner {
+                    2
+                } else {
+                    1
+                };
+                succ[i].push(ei as u32);
+                succ[ei].push(j);
+                ei += 1;
+            }
+        }
+        let mut pred: Vec<Vec<u32>> = vec![Vec::new(); total];
+        for i in 0..total {
+            for &j in &succ[i] {
+                pred[j as usize].push(i as u32);
+            }
+        }
+        let game = ParityGame { owner, priority, succ, pred };
+        let allowed = vec![true; total];
+        let (even_wins, _) = game.solve(&allowed);
+        for i in 0..n {
+            winner_regions[winner as usize][i] = even_wins[i];
+        }
+    }
+    // Map back to stored keys, from the side-to-move perspective.
+    for (i, &k) in keys.iter().enumerate() {
+        if value[i] != 0 {
+            continue;
+        }
+        let p = Position::from_key(k);
+        let idx = pos_index[&k] as usize;
+        let stm_wins = winner_regions[p.turn as usize][idx];
+        let opp_wins = winner_regions[(1 - p.turn) as usize][idx];
+        debug_assert!(!(stm_wins && opp_wins), "perpetual regions overlap at {}", p.to_sfen());
+        result[i] = if stm_wins {
+            1
+        } else if opp_wins {
+            -1
+        } else {
+            0
+        };
+    }
+    result
 }
 
 /// All material signatures with `total` non-king pieces and at most
@@ -1687,8 +1976,18 @@ mod tests {
                     assert_eq!(max, d - 1);
                 }
                 Outcome::Draw => {
-                    assert!(successors.iter().all(|o| !matches!(o, Outcome::Loss(_))));
+                    assert!(successors
+                        .iter()
+                        .all(|o| !matches!(o, Outcome::Loss(_) | Outcome::PerpetualLoss)));
                     assert!(successors.iter().any(|o| *o == Outcome::Draw));
+                }
+                Outcome::PerpetualWin => {
+                    assert!(successors.iter().any(|o| *o == Outcome::PerpetualLoss));
+                }
+                Outcome::PerpetualLoss => {
+                    assert!(successors
+                        .iter()
+                        .all(|o| matches!(o, Outcome::Win(_) | Outcome::PerpetualWin)));
                 }
             }
         }
@@ -1842,13 +2141,32 @@ mod tests {
                     assert!(
                         successor_outcomes
                             .iter()
-                            .all(|o| !matches!(o, Outcome::Loss(_))),
+                            .all(|o| !matches!(o, Outcome::Loss(_) | Outcome::PerpetualLoss)),
                         "draw with move to loss at {}",
                         p.to_sfen()
                     );
                     assert!(
                         successor_outcomes.iter().any(|o| *o == Outcome::Draw),
                         "draw without drawing move at {}",
+                        p.to_sfen()
+                    );
+                }
+                Outcome::PerpetualWin => {
+                    assert!(
+                        successor_outcomes
+                            .iter()
+                            .any(|o| *o == Outcome::PerpetualLoss),
+                        "perpetual win without move to perpetual loss at {}",
+                        p.to_sfen()
+                    );
+                }
+                Outcome::PerpetualLoss => {
+                    assert!(
+                        successor_outcomes.iter().all(|o| matches!(
+                            o,
+                            Outcome::Win(_) | Outcome::PerpetualWin
+                        )),
+                        "perpetual loss with escape move at {}",
                         p.to_sfen()
                     );
                 }
@@ -1999,6 +2317,215 @@ mod tests {
     }
 
     #[test]
+    fn parity_game_handcrafted() {
+        // Node-priority parity games with known solutions.
+        // Graph A: even owns node0 (prio3) -> node1; odd owns node1
+        // (prio1) -> node1. Min priority i.o. = 1 (odd) => odd wins both.
+        let game = ParityGame {
+            owner: vec![0, 1],
+            priority: vec![3, 1],
+            succ: vec![vec![1], vec![1]],
+            pred: vec![vec![], vec![0, 1]],
+        };
+        let (even, odd) = game.solve(&[true, true]);
+        assert_eq!(even, vec![false, false]);
+        assert_eq!(odd, vec![true, true]);
+        // Graph B: odd at node1 can move to node2 (prio2 self-loop) or
+        // stay at node1 (prio1); odd chooses prio1 loop => odd wins.
+        // If node1 instead forced to node2, even wins.
+        let game = ParityGame {
+            owner: vec![0, 1, 0],
+            priority: vec![3, 1, 2],
+            succ: vec![vec![1], vec![2], vec![2]],
+            pred: vec![vec![], vec![0], vec![1, 2]],
+        };
+        let (even, odd) = game.solve(&[true, true, true]);
+        assert_eq!(even, vec![true, true, true]);
+        assert_eq!(odd, vec![false, false, false]);
+        // Graph C: even at node0 chooses between prio1 loop (node1) and
+        // prio2 loop (node2): even chooses node2.
+        let game = ParityGame {
+            owner: vec![0, 1, 1],
+            priority: vec![3, 1, 2],
+            succ: vec![vec![1, 2], vec![1], vec![2]],
+            pred: vec![vec![], vec![0, 1], vec![0, 2]],
+        };
+        let (even, _) = game.solve(&[true, true, true]);
+        assert_eq!(even, vec![true, false, true]);
+    }
+
+    #[test]
+    fn continuous_check_classification_sspp() {
+        // SSPP graph draws: 5,240 canonical positions. Under the
+        // continuous-check rule, 787 are perpetual wins for the side to
+        // move, 362 perpetual losses, and 4,091 genuine draws. (Cross-
+        // checked with an independent Python implementation of the rules
+        // plus a separate Zielonka parity solver over the full,
+        // non-canonical draw graph: 3,144 / 1,448 / 16,364 full-space.)
+        let solution = solve(material_from_str("SSPP").unwrap());
+        let (win, loss, draw) = solution.counts();
+        assert_eq!((win, loss, draw), (249_408, 274_697, 5_240));
+        assert_eq!(solution.perpetual_counts(), (787, 362, 4_091));
+        // A concrete perpetual-check cycle: sente's promoted silver
+        // checks the gote king around the corner, and every sente move
+        // that avoids mate gives check again, so sente to move loses
+        // by continuous-check repetition (verified by both
+        // implementations).
+        let p = pos("1K1/2+S/1k1 b s2p");
+        assert_eq!(solution.lookup(&p), Some(Outcome::PerpetualLoss));
+        assert!(!solution.best_moves(&p).is_empty());
+    }
+
+    /// Independent legal-move generator for cross-checking: enumerates
+    /// every (from, to, promote) and drop combination and tests piece
+    /// geometry from explicit movement definitions, rather than attack
+    /// masks. Uchifuzume is tested by this generator's own recursion.
+    fn brute_legal_moves(pos: &Position, depth: u32) -> Vec<(Option<usize>, usize, u8, bool)> {
+        fn geometry_ok(pos: &Position, from: usize, to: usize) -> bool {
+            let c = pos.board[from];
+            let (kind, owner, promoted) = (cell_kind(c), cell_owner(c), cell_promoted(c));
+            let (ff, fr) = (file_of(from), rank_of(from));
+            let (tf, tr) = (file_of(to), rank_of(to));
+            let (df, dr) = (tf - ff, (tr - fr) * if owner == SENTE { 1 } else { -1 });
+            // dr is now in sente-forward coordinates (forward = -1).
+            let step = |set: &[(i32, i32)]| set.contains(&(df, dr));
+            let gold = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (0, 1)];
+            let clear_path = |pos: &Position| {
+                let sf = df.signum();
+                let sr = (tr - fr).signum();
+                let (mut f, mut r) = (ff + sf, fr + sr);
+                while (f, r) != (tf, tr) {
+                    if pos.board[(r * 3 + f) as usize] != 0 {
+                        return false;
+                    }
+                    f += sf;
+                    r += sr;
+                }
+                true
+            };
+            match (kind, promoted) {
+                (KING, _) => df.abs() <= 1 && dr.abs() <= 1 && (df, dr) != (0, 0),
+                (GOLD, _) => step(&gold),
+                (SILVER, false) => step(&[(-1, -1), (0, -1), (1, -1), (-1, 1), (1, 1)]),
+                (KNIGHT, false) => step(&[(-1, -2), (1, -2)]),
+                (PAWN, false) => step(&[(0, -1)]),
+                (SILVER | KNIGHT | LANCE | PAWN, true) => step(&gold),
+                (ROOK, false) => (df == 0) != (dr == 0) && clear_path(pos),
+                (ROOK, true) => {
+                    ((df == 0) != (dr == 0) && clear_path(pos))
+                        || step(&[(-1, -1), (1, -1), (-1, 1), (1, 1)])
+                }
+                (BISHOP, false) => df.abs() == dr.abs() && df != 0 && clear_path(pos),
+                (BISHOP, true) => {
+                    (df.abs() == dr.abs() && df != 0 && clear_path(pos))
+                        || step(&[(0, -1), (0, 1), (-1, 0), (1, 0)])
+                }
+                (LANCE, false) => df == 0 && dr < 0 && clear_path(pos),
+                _ => false,
+            }
+        }
+        let mover = pos.turn;
+        let mut out = Vec::new();
+        for from in 0..9 {
+            let c = pos.board[from];
+            if c == 0 || cell_owner(c) != mover {
+                continue;
+            }
+            let kind = cell_kind(c);
+            for to in 0..9 {
+                if to == from || !geometry_ok(pos, from, to) {
+                    continue;
+                }
+                let target = pos.board[to];
+                if target != 0 && (cell_owner(target) == mover || cell_kind(target) == KING) {
+                    continue;
+                }
+                for promote in [false, true] {
+                    if promote
+                        && !(promotable(kind)
+                            && !cell_promoted(c)
+                            && (in_promotion_zone(mover, from) || in_promotion_zone(mover, to)))
+                    {
+                        continue;
+                    }
+                    if !promote
+                        && !cell_promoted(c)
+                        && promotable(kind)
+                        && is_dead_square(kind, mover, to)
+                    {
+                        continue;
+                    }
+                    let mv = Move { from: Some(from), to, kind, promote };
+                    if !in_check(&apply(pos, mv), mover) {
+                        out.push((Some(from), to, kind, promote));
+                    }
+                }
+            }
+        }
+        for kind in ROOK..=PAWN {
+            if pos.hands[mover as usize][(kind - 1) as usize] == 0 {
+                continue;
+            }
+            for to in 0..9 {
+                if pos.board[to] != 0 || is_dead_square(kind, mover, to) {
+                    continue;
+                }
+                if kind == PAWN
+                    && (0..3).any(|rank| {
+                        let c = pos.board[rank * 3 + file_of(to) as usize];
+                        c != 0
+                            && cell_kind(c) == PAWN
+                            && cell_owner(c) == mover
+                            && !cell_promoted(c)
+                    })
+                {
+                    continue;
+                }
+                let mv = Move { from: None, to, kind, promote: false };
+                let next = apply(pos, mv);
+                if in_check(&next, mover) {
+                    continue;
+                }
+                if kind == PAWN
+                    && depth < 8
+                    && in_check(&next, 1 - mover)
+                    && brute_legal_moves(&next, depth + 1).is_empty()
+                {
+                    continue;
+                }
+                out.push((None, to, kind, false));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn legal_moves_match_independent_generator() {
+        // Exhaustive over every position of all signatures up to two
+        // pieces and selected three-piece signatures.
+        let mut materials: Vec<[u8; 7]> = Vec::new();
+        for total in 0..=2u8 {
+            materials.extend(materials_of_size(total, 2));
+        }
+        for name in ["SSP", "GSP", "RBP", "BSL", "RNP", "PP"] {
+            materials.push(material_from_str(name).unwrap());
+        }
+        for material in materials {
+            for k in enumerate_positions(material) {
+                let p = Position::from_key(k);
+                let mut fast: Vec<(Option<usize>, usize, u8, bool)> = legal_moves(&p)
+                    .iter()
+                    .map(|m| (m.from, m.to, m.kind, m.promote))
+                    .collect();
+                let mut brute = brute_legal_moves(&p, 0);
+                fast.sort();
+                brute.sort();
+                assert_eq!(fast, brute, "move mismatch at {}", p.to_sfen());
+            }
+        }
+    }
+
+    #[test]
     fn tablebase_round_trip() {
         let material = material_from_str("SP").unwrap();
         let solution = solve(material);
@@ -2021,7 +2548,7 @@ mod tests {
         solution.save_compact(&compact_path).unwrap();
         let buf = std::fs::read(&compact_path).unwrap();
         assert_eq!(buf.len(), 24 + solution.len() * 12);
-        assert_eq!(&buf[..8], b"SH33C001");
+        assert_eq!(&buf[..8], b"SH33C002");
         let key_at = |i: usize| -> u128 {
             let mut bytes = [0u8; 16];
             bytes[..11].copy_from_slice(&buf[24 + i * 12..24 + i * 12 + 11]);

@@ -12,14 +12,17 @@ fn report_line(material: [u8; 7]) -> (Solution, String) {
     let solution = solve(material);
     let elapsed = start.elapsed();
     let (win, loss, draw) = solution.counts();
+    let (pwin, ploss, _) = solution.perpetual_counts();
     let line = format!(
-        "material {:<6} positions {:>9} edges {:>10} win {:>9} loss {:>9} draw {:>9} max_dtm {:>3} time {:.3}s",
+        "material {:<6} positions {:>9} edges {:>10} win {:>9} loss {:>9} draw {:>9} pwin {:>7} ploss {:>7} max_dtm {:>3} time {:.3}s",
         material_to_str(material),
         solution.len(),
         solution.edges,
         win,
         loss,
-        draw,
+        draw - pwin - ploss,
+        pwin,
+        ploss,
         solution.max_dtm(),
         elapsed.as_secs_f64()
     );
@@ -39,6 +42,14 @@ fn outcome_str(outcome: Option<Outcome>, turn: u8) -> String {
             d
         ),
         Some(Outcome::Draw) => "draw".to_string(),
+        Some(Outcome::PerpetualWin) => format!(
+            "{} wins by continuous-check repetition",
+            if turn == SENTE { "sente" } else { "gote" }
+        ),
+        Some(Outcome::PerpetualLoss) => format!(
+            "{} wins by continuous-check repetition",
+            if turn == SENTE { "gote" } else { "sente" }
+        ),
         None => "not in solved space".to_string(),
     }
 }

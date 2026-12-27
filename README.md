@@ -56,16 +56,18 @@ Standard shogi rules on a 3×3 board:
   king is never captured; checkmate ends the game. Having no legal move
   loses, checkmated or not.
 - **Sennichite**: fourfold repetition of the same position
-  (board, hands, turn) is a draw in the graph solution — unresolved
-  positions after retrograde propagation are exactly the positions from
-  which neither side can force mate, so optimal play cycles.
-  **Continuous-check repetition** is a loss for the
-  checking side in an actual game. That is a property of the game
-  history, not of a single position, so it is adjudicated separately
-  (`adjudicate_repetition`): if one player's moves in the repetition
-  cycle were all checks, that player loses. A player who can only avoid
-  losing by checking forever does not gain a draw in a real game even
-  though the position is a graph-theoretic draw.
+  (board, hands, turn) is a draw — unresolved positions after
+  retrograde propagation are exactly the positions from which neither
+  side can force mate, so optimal play cycles.
+  **Continuous-check repetition** (連続王手の千日手) is a loss for the
+  checking side, and is folded into the solution: graph draws are
+  classified by solving a parity game on the draw subgraph (a player
+  who can only avoid mate by checking forever loses; a player who can
+  force that on the opponent while playing non-checking moves
+  infinitely often wins). In `SSPP`, of 5,240 canonical graph draws,
+  787 are perpetual wins and 362 perpetual losses for the side to
+  move, leaving 4,091 genuine draws. `adjudicate_repetition` also
+  adjudicates an actual game history.
 
 Background: 9-masu shogi (Aono Teruichi) uses a 3×3 board, three chosen
 pieces per side, 40 initial patterns, promotion on the enemy home rank,
@@ -166,10 +168,13 @@ win is 49 plies, e.g. `1sK/2P/SPk w -` (gote to move, best `2a1b`) and
 (slowest mate against optimal defence) is 48 plies, e.g.
 `2K/2s/SPk b p`.
 
-Tests (20) cover move generation, nifu, dead drops, forced promotion,
+Tests (23) cover move generation, nifu, dead drops, forced promotion,
 uchifuzume (illegal pawn-drop mate vs legal gold-drop mate), king
-safety, mirror symmetry, kings-only all-draw, and repetition
-adjudication including continuous check. Exhaustive verification tests
+safety, mirror symmetry, kings-only all-draw, repetition adjudication,
+the parity-game solver, continuous-check classification counts for
+`SSPP` (cross-checked against an independent Python implementation),
+and exhaustive agreement of legal-move generation with an independent
+brute-force generator. Exhaustive verification tests
 check, over *every* position of all signatures with up to two non-king
 pieces and a selection of three-piece signatures: the retrograde
 fixed-point conditions with exact DTM minimality/maximality and parity,
@@ -190,5 +195,6 @@ and tablebase save/load round-trips.
   per signature.
 - Persistent tablebase files per signature (`build` / `probe` commands
   exist; `SH33_TIMING=1` prints phase timings).
-- Continuous-check-aware solving (history-dependent adjudication is
-  implemented; folding it into the graph solution is open).
+- Result logs recorded before the continuous-check classification
+  report graph draws; the five-piece sweep is being re-run with
+  `pwin`/`ploss` columns so every recorded draw count is rule-exact.

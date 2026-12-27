@@ -5,9 +5,12 @@ retrograde analysis.
 
 **Strong solving** has one definition: determine the outcome
 (win / loss / draw), the optimal moves, and the distance to mate for
-**every** position. The final goal is every position of 3x3 shogi —
-arbitrary piece counts, placements, and hands. There is no distinguished
-initial position; any position can be given as input and answered.
+**every** position. The scope is arbitrary combinations of the piece
+kinds and counts of a real shogi set — caps **R2 B2 G4 S4 N4 L4 P18**
+(plus the two kings): `PPP` exists, `RRR` does not. There is no
+distinguished initial position; any position within the caps can be
+given as input and answered. Signature counts within the caps:
+size 4 = 196, size 5 = 402, size 6 = 729, size 7 = 1191.
 
 Implementation is staged by *material signature* (the multiset of
 non-king base kinds on board plus in hands). Captures and promotions
@@ -107,7 +110,7 @@ files from file 3 to file 1, as in SFEN.
 cargo run --release -- query 'k2/3/2K b SPsp'   # arbitrary position
 cargo run --release -- solve SSPP               # one material signature
 cargo run --release -- san-san                  # king placements, S+P in hand
-cargo run --release -- all 4 results/all-4piece.log  # all 161 four-piece signatures, resumable
+cargo run --release -- all 4 results/all-4piece.log  # all 196 four-piece signatures, resumable
 cargo test --release
 ```
 
@@ -115,14 +118,42 @@ cargo test --release
 
 - Bitboards: 9 squares in a `u16`; occupancy per owner, attack masks per
   piece (step tables + sliding rays for rook/bishop/lance).
-- Position key: `u128` (board 9×6 bits, hands 14×2 bits, turn 1 bit),
-  hashed with a splitmix-style hasher into the position index.
+- Position key: `u128`, 97 bits used (board 9×6 bits, hands 2×21 bits
+  with per-kind field widths sized to the caps — R/B 2 bits, G/S/N/L
+  3 bits, P 5 bits — turn 1 bit), hashed with a splitmix-style hasher
+  into an open-addressing position index (load ≤ 0.7).
 - Enumeration per material signature with legality filtering, forward
   edge generation with full legal move generation (including
   uchifuzume), reverse CSR adjacency, then retrograde propagation:
   terminal losses (no legal move, DTM 0) → predecessors are wins →
   positions whose successors are all wins are losses. Residual =
   draw. DTM is in plies.
+- Method choice (measured 2026-12-28): canonical enumeration +
+  reverse-CSR retrograde, *not* dense ranked indexing over all
+  arrangements. Ranked indexing (digit-DP over arrangements, 1 byte
+  per arrangement, predecessor generation) is the classic chess
+  tablebase design, but here arrangements outnumber canonical legal
+  positions ~20:1 (SSPP: 6.17M arrangements vs 529k canonical;
+  worst five-piece signature 383M vs 19.5M; size-5 total 37.1B
+  arrangements over 402 signatures), because hands, promotions and
+  legality (nifu, dead pieces, check) make most arrangements illegal
+  or redundant. A ranked binary would be ~20× the canonical size
+  before compression and far worse after it (see format below), and
+  predecessor generation in shogi (drops, captures, promotions,
+  uchifuzume) is a large correctness risk. Canonical storage is
+  ~45 bytes/position in RAM (keys 16, index ~6, reverse edges
+  ~11 + offsets 4, value/DTM/perpetual/remaining ~5, frontier queue);
+  the largest five-piece signature solved so far (19.5M positions)
+  peaked at 1.55 GB with the previous, heavier layout.
+- Tablebase format v3 (`SH33C003`), for per-signature xz-compressed
+  GitHub Releases assets and the Pages UI: 24-byte header (magic,
+  material, count), then sorted canonical keys delta-encoded as
+  LEB128 varints, then one varint outcome code per position
+  (0 draw, 1 perpetual win, 2 perpetual loss, ≥3: DTM = code − 3,
+  odd = win, even = loss — exact for any DTM). Sorted-key deltas are
+  tiny, so `sspp.tb` is 1.51 MB raw / 199 KB xz = 0.38 B/position
+  (old fixed-record format: 6.35 MB / 339 KB xz). Keys are explicit,
+  so lookup is a binary search with no enumeration-order reproduction.
 - Symmetry-group canonicalisation: the game is invariant under
   left-right mirror, and under 180-degree rotation / top-bottom flip
   combined with swapping owners, hands and turn (sente and gote
@@ -170,13 +201,16 @@ win is 49 plies, e.g. `1sK/2P/SPk w -` (gote to move, best `2a1b`) and
 (slowest mate against optimal defence) is 48 plies, e.g.
 `2K/2s/SPk b p`.
 
-Tests (23) cover move generation, nifu, dead drops, forced promotion,
+Tests (25) cover move generation, nifu, dead drops, forced promotion,
 uchifuzume (illegal pawn-drop mate vs legal gold-drop mate), king
 safety, mirror symmetry, kings-only all-draw, repetition adjudication,
 the parity-game solver, continuous-check classification counts for
 `SSPP` (cross-checked against an independent Python implementation),
-and exhaustive agreement of legal-move generation with an independent
-brute-force generator. Exhaustive verification tests
+exhaustive agreement of legal-move generation with an independent
+brute-force generator, key round-trips with hand counts ≥ 4 (up to
+18 pawns), and exhaustive fixed-point verification of signatures
+beyond the old max-two-of-a-kind stages (`PPP`, `PPPP`, `GGGG`,
+`SSSS`, `PPPPP`). Exhaustive verification tests
 check, over *every* position of all signatures with up to two non-king
 pieces and a selection of three-piece signatures: the retrograde
 fixed-point conditions with exact DTM minimality/maximality and parity,
@@ -186,17 +220,17 @@ and tablebase save/load round-trips.
 
 ## Next stages
 
-- Larger material signatures (5, 6, ... non-king pieces; 266 five-piece
-  signatures with at most two of a kind). Position count grows steeply:
-  `RBSSP` already has 14.4M symmetry-group canonical positions.
-  Symmetry-group canonicalisation, board-level enumeration pruning, an
-  open-addressing position index and
-  parallel edge generation are in place; parallel enumeration and
-  memory-leaner edge storage are the next optimisations if needed.
-  `all <size> <log>` resumes from a results log, so long runs checkpoint
-  per signature.
-- Persistent tablebase files per signature (`build` / `probe` commands
-  exist; `SH33_TIMING=1` prints phase timings).
-- Result logs recorded before the continuous-check classification
-  report graph draws; the five-piece sweep is being re-run with
-  `pwin`/`ploss` columns so every recorded draw count is rule-exact.
+- Redo sizes ≤ 5 within the real caps (196 + 402 signatures; the
+  recorded logs cover only the max-two-of-a-kind subsets, 161 + 98,
+  and serve as validation ground truth). Estimated from measured
+  rates: a few minutes for size 4, roughly an hour for size 5 on
+  this VM; tablebases ~0.38 B/position xz-compressed go to GitHub
+  Releases per signature while they fit.
+- Size 6 (729 signatures) is the stretch goal: canonical positions
+  grow ~10× per added piece, so the largest signature may reach
+  ~150M positions / ~7 GB RAM with the current layout — borderline
+  on this VM. Predecessor generation or a minimal-perfect-hash index
+  (dropping stored keys) are the next steps if needed.
+- `all <size> <log>` resumes from a results log, so long runs
+  checkpoint per signature. `build-compact` writes a v3 tablebase;
+  `probe` reads one back.

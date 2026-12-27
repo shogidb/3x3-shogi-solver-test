@@ -103,7 +103,7 @@ files from file 3 to file 1, as in SFEN.
 cargo run --release -- query 'k2/3/2K b SPsp'   # arbitrary position
 cargo run --release -- solve SSPP               # one material signature
 cargo run --release -- san-san                  # king placements, S+P in hand
-cargo run --release -- all                      # all 161 four-piece signatures
+cargo run --release -- all 4 results/all-4piece.log  # all 161 four-piece signatures, resumable
 cargo test --release
 ```
 
@@ -119,8 +119,10 @@ cargo test --release
   terminal losses (no legal move, DTM 0) → predecessors are wins →
   positions whose successors are all wins are losses. Residual =
   draw. DTM is in plies.
-- Mirror symmetry (left-right) is tested; canonicalisation under
-  symmetry is a planned optimisation for larger signatures.
+- Mirror symmetry (left-right) canonicalisation: only the smaller of
+  each mirror pair of boards is enumerated (hands and turn are
+  mirror-invariant), halving the stored space. Equivalence with the
+  full solve is tested exhaustively on several signatures.
 
 ## Results so far
 
@@ -135,6 +137,16 @@ mirror symmetry, storing about half as many positions
 | `SSPP` | 2,116,428 | 6,292,584 | 997,294 | 1,098,178 | 20,956 | 49 plies | ≈8 s |
 | `GSSPP` | 15,894,412 | 46,467,532 | 6,839,078 | 8,994,012 | 61,322 | 64 plies | ≈88 s |
 
+**All four-piece signatures are solved.** Every material signature with
+four non-king pieces and at most two of a kind (161 signatures) has an
+exact canonical solution recorded in `results/all-4piece.log`
+(per-solve peak memory for the last 83 in
+`results/all-4piece-memory.log`, at most 218 MB). Totals over the 161
+canonical spaces: 244,080,202 positions, 655,172,458 edges,
+102,523,164 wins / 140,197,264 losses / 1,359,774 draws for the side to
+move. The largest space is `RBSP` (4,161,320 canonical positions); the
+largest DTM is 59 plies (`BBSP`).
+
 Example: `k2/3/2K b SPsp` (kings in opposite corners, silver + pawn in
 each hand, sente to move) is a sente win in 27 plies, best move `S*2b`.
 
@@ -148,19 +160,27 @@ win is 49 plies, e.g. `1sK/2P/SPk w -` (gote to move, best `2a1b`) and
 (slowest mate against optimal defence) is 48 plies, e.g.
 `2K/2s/SPk b p`.
 
-Tests (16) cover move generation, nifu, dead drops, forced promotion,
+Tests (20) cover move generation, nifu, dead drops, forced promotion,
 uchifuzume (illegal pawn-drop mate vs legal gold-drop mate), king
-safety, retrograde fixed-point consistency on a small signature,
-mirror symmetry, kings-only all-draw, and repetition adjudication
-including continuous check.
+safety, mirror symmetry, kings-only all-draw, and repetition
+adjudication including continuous check. Exhaustive verification tests
+check, over *every* position of all signatures with up to two non-king
+pieces and a selection of three-piece signatures: the retrograde
+fixed-point conditions with exact DTM minimality/maximality and parity,
+successor closure and legality, canonical-vs-full solve equivalence,
+enumeration completeness against an independent brute-force enumerator,
+and tablebase save/load round-trips.
 
 ## Next stages
 
-- Larger material signatures (5, 6, ... non-king pieces). Position count
-  grows steeply with piece count, so this needs symmetry canonicalisation
-  (mirror symmetry already halves the space in principle), parallel
-  enumeration, and memory-lean edge storage. Edge generation is already
-  parallelised over position chunks.
+- Larger material signatures (5, 6, ... non-king pieces; 266 five-piece
+  signatures with at most two of a kind). Position count grows steeply:
+  `RBSSP` already has 28.8M canonical positions. Mirror canonicalisation,
+  board-level enumeration pruning, an open-addressing position index and
+  parallel edge generation are in place; parallel enumeration and
+  memory-leaner edge storage are the next optimisations if needed.
+  `all <size> <log>` resumes from a results log, so long runs checkpoint
+  per signature.
 - Persistent tablebase files per signature (`build` / `probe` commands
   exist; `SH33_TIMING=1` prints phase timings).
 - Continuous-check-aware solving (history-dependent adjudication is

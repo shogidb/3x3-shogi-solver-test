@@ -46,6 +46,9 @@ pub const MATERIAL_CAPS: [u8; 7] = [2, 2, 4, 4, 4, 4, 18];
 /// the caps above: R/B need 2 bits (0..=2), G/S/N/L 3 bits (0..=4),
 /// P 5 bits (0..=18). Total 21 bits per owner.
 const HAND_BITS: [u32; 7] = [2, 2, 3, 3, 3, 3, 5];
+/// Prefix sums of `HAND_BITS`: bit offset of each kind within one
+/// owner's 21-bit hand block.
+const HAND_OFFSET: [u32; 7] = [0, 2, 4, 7, 10, 13, 16];
 const HAND_BITS_PER_OWNER: u32 = 21;
 /// Bit position of the turn flag in the packed key.
 const TURN_SHIFT: u32 = 54 + 2 * HAND_BITS_PER_OWNER; // 96
@@ -543,6 +546,36 @@ pub fn apply(pos: &Position, mv: Move) -> Position {
     next
 }
 
+/// Packed key of `apply(pos, mv)`, updated incrementally from `pos`'s
+/// key instead of repacking the whole position (the edge-generation
+/// hot path). Hand fields are incremented/decremented in place; the
+/// counts stay within the material caps, so no field overflows into
+/// its neighbour.
+fn next_key(pos: &Position, key: u128, mv: Move) -> u128 {
+    let mover = pos.turn;
+    let mut k = key ^ (1u128 << TURN_SHIFT);
+    let hand_shift = |kind: u8| {
+        54 + mover as u32 * HAND_BITS_PER_OWNER + HAND_OFFSET[(kind - 1) as usize]
+    };
+    match mv.from {
+        Some(from) => {
+            let c = pos.board[from];
+            k &= !(0x3fu128 << (from * 6));
+            let captured = pos.board[mv.to];
+            if captured != 0 {
+                k += 1u128 << hand_shift(cell_kind(captured));
+            }
+            let placed = cell(cell_kind(c), mover, cell_promoted(c) || mv.promote);
+            k = (k & !(0x3fu128 << (mv.to * 6))) | ((placed as u128) << (mv.to * 6));
+        }
+        None => {
+            k -= 1u128 << hand_shift(mv.kind);
+            k |= (cell(mv.kind, mover, false) as u128) << (mv.to * 6);
+        }
+    }
+    k
+}
+
 /// Legal moves for the side to move.
 ///
 /// Rules enforced: king safety (王手放置禁止), nifu (二歩), dead-piece
@@ -894,6 +927,26 @@ impl KeyStore {
         self.hi.shrink_to_fit();
         self.top.shrink_to_fit();
     }
+    /// Concatenate another store (parallel enumeration merge), shifting
+    /// its top-bit bitset by this store's length.
+    fn append(&mut self, other: KeyStore) {
+        let base = self.len();
+        let other_len = other.len();
+        self.lo.extend(other.lo);
+        self.hi.extend(other.hi);
+        self.top.resize((base + other_len).div_ceil(64), 0);
+        let word_shift = base / 64;
+        let bit_shift = base % 64;
+        for (i, &w) in other.top.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            self.top[word_shift + i] |= w << bit_shift;
+            if bit_shift != 0 && word_shift + i + 1 < self.top.len() {
+                self.top[word_shift + i + 1] |= w >> (64 - bit_shift);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -919,7 +972,10 @@ pub enum Outcome {
 pub struct Solution {
     pub material: [u8; 7],
     pub keys: Vec<u128>,
-    index: KeyIndex,
+    /// Lazily built on first lookup: tablebase generation (the hot
+    /// path) never needs it after solving, and building it costs
+    /// ~1 s per 25M positions.
+    index: std::sync::OnceLock<KeyIndex>,
     /// 1 = win for side to move, -1 = loss, 0 = draw.
     pub value: Vec<i8>,
     /// Distance to mate in plies; -1 for draws.
@@ -946,7 +1002,10 @@ impl Solution {
         } else {
             pos.key()
         };
-        let idx = self.index.get(key, |i| self.keys[i as usize])?;
+        let index = self
+            .index
+            .get_or_init(|| KeyIndex::build_with(self.keys.len(), |i| self.keys[i]));
+        let idx = index.get(key, |i| self.keys[i as usize])?;
         Some(match self.value[idx as usize] {
             1 => Outcome::Win(self.dtm[idx as usize] as i32),
             -1 => Outcome::Loss(self.dtm[idx as usize] as i32),
@@ -1035,6 +1094,17 @@ enum KeySink<'a> {
     /// never materialises a Vec<u128> of all keys).
     CollectCanonicalSoA(&'a mut KeyStore),
     CountCanonical(&'a mut usize),
+    /// Partial board states at the split square, for parallel
+    /// enumeration: each state is then enumerated by one thread.
+    CollectStates(&'a mut Vec<EnumState>, usize),
+}
+
+#[derive(Clone, Copy)]
+struct EnumState {
+    board: [u8; 9],
+    board_counts: [u8; 7],
+    kings: [bool; 2],
+    board_pieces: u32,
 }
 
 fn enumerate_positions_canonical(material: [u8; 7], canonical: bool) -> Vec<u128> {
@@ -1064,7 +1134,7 @@ fn enumerate_positions_canonical(material: [u8; 7], canonical: bool) -> Vec<u128
     keys
 }
 
-fn enumerate_canonical_store(material: [u8; 7]) -> KeyStore {
+fn enumerate_canonical_store(material: [u8; 7], threads: usize) -> KeyStore {
     let total: u32 = material.iter().map(|&n| n as u32).sum();
     // Virtual reserve only (pages touched as keys are pushed); avoids
     // growth-doubling transients at ~200M keys. Largest 6-piece
@@ -1074,20 +1144,77 @@ fn enumerate_canonical_store(material: [u8; 7]) -> KeyStore {
         5 => 1 << 25,
         _ => 230_000_000,
     };
+    if threads <= 1 {
+        let mut store = KeyStore::with_capacity(reserve);
+        let mut board = [0u8; 9];
+        let mut board_counts = [0u8; 7];
+        enumerate_square(
+            0,
+            &mut board,
+            &mut board_counts,
+            [false; 2],
+            0,
+            total,
+            material,
+            true,
+            &mut KeySink::CollectCanonicalSoA(&mut store),
+        );
+        store.shrink_to_fit();
+        return store;
+    }
+    // Parallel enumeration: collect the partial boards after the
+    // first three squares (thousands of states), then let each thread
+    // enumerate an interleaved share into its own store and merge in
+    // thread order (deterministic). Enumeration was ~30% of solve
+    // time single-threaded while edge generation already parallelised.
+    const SPLIT_SQ: usize = 3;
+    let mut states: Vec<EnumState> = Vec::new();
+    {
+        let mut board = [0u8; 9];
+        let mut board_counts = [0u8; 7];
+        enumerate_square(
+            0,
+            &mut board,
+            &mut board_counts,
+            [false; 2],
+            0,
+            total,
+            material,
+            true,
+            &mut KeySink::CollectStates(&mut states, SPLIT_SQ),
+        );
+    }
+    let stores: Vec<KeyStore> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let states = &states;
+                scope.spawn(move || {
+                    let mut store = KeyStore::with_capacity(reserve / threads + 1024);
+                    for state in states.iter().skip(t).step_by(threads) {
+                        let mut board = state.board;
+                        let mut board_counts = state.board_counts;
+                        enumerate_square(
+                            SPLIT_SQ,
+                            &mut board,
+                            &mut board_counts,
+                            state.kings,
+                            state.board_pieces,
+                            total,
+                            material,
+                            true,
+                            &mut KeySink::CollectCanonicalSoA(&mut store),
+                        );
+                    }
+                    store
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
     let mut store = KeyStore::with_capacity(reserve);
-    let mut board = [0u8; 9];
-    let mut board_counts = [0u8; 7];
-    enumerate_square(
-        0,
-        &mut board,
-        &mut board_counts,
-        [false; 2],
-        0,
-        total,
-        material,
-        true,
-        &mut KeySink::CollectCanonicalSoA(&mut store),
-    );
+    for part in stores {
+        store.append(part);
+    }
     store.shrink_to_fit();
     store
 }
@@ -1104,6 +1231,17 @@ fn enumerate_square(
     canonical: bool,
     keys: &mut KeySink,
 ) {
+    if let KeySink::CollectStates(states, split_sq) = keys {
+        if sq == *split_sq {
+            states.push(EnumState {
+                board: *board,
+                board_counts: *board_counts,
+                kings,
+                board_pieces,
+            });
+            return;
+        }
+    }
     if sq == 9 {
         if !(kings[0] && kings[1]) {
             return;
@@ -1119,19 +1257,17 @@ fn enumerate_square(
         if sente_in_check && gote_in_check {
             return;
         }
-        if canonical {
-            let mut board_bits: u128 = 0;
-            for (i, &c) in board.iter().enumerate() {
-                board_bits |= (c as u128) << (i * 6);
-            }
-            if mirror_board_bits(board_bits) < board_bits {
-                return;
-            }
+        let mut board_bits: u128 = 0;
+        for (i, &c) in board.iter().enumerate() {
+            board_bits |= (c as u128) << (i * 6);
+        }
+        if canonical && mirror_board_bits(board_bits) < board_bits {
+            return;
         }
         let legal_turns = [!gote_in_check, !sente_in_check];
         // Distribute the remaining material between the two hands.
         let remaining: [u8; 7] = std::array::from_fn(|i| material[i] - board_counts[i]);
-        distribute_hands(board, remaining, 0, [[0; 7]; 2], legal_turns, keys);
+        distribute_hands(board_bits, remaining, 0, 0, legal_turns, canonical, keys);
         return;
     }
     let squares_left = 9 - sq;
@@ -1232,42 +1368,61 @@ fn enumerate_square(
     board[sq] = 0;
 }
 
+/// Distribute the remaining material between the two hands, building
+/// the packed hand bits incrementally. With `canonical`, only the
+/// sente-to-move key is emitted and no canonicalisation check is
+/// needed: the turn flag is the key's top bit, so every orbit's
+/// minimum has sente to move (rotation/flip swap the turn), and the
+/// board was already pruned to mirror-canonical in `enumerate_square`,
+/// so a sente-to-move key here is <= all three other orbit elements.
+/// (Previously both turns were generated and half discarded by a full
+/// canonical-key comparison per hand distribution.)
 fn distribute_hands(
-    board: &[u8; 9],
+    board_bits: u128,
     remaining: [u8; 7],
     kind_idx: usize,
-    hands: [[u8; 7]; 2],
+    hand_bits: u128,
     legal_turns: [bool; 2],
+    canonical: bool,
     keys: &mut KeySink,
 ) {
     if kind_idx == 7 {
-        for turn in [SENTE, GOTE] {
-            if legal_turns[turn as usize] {
-                let pos = Position { board: *board, hands, turn };
-                let key = pos.key();
-                match keys {
-                    KeySink::Collect(vec) => vec.push(key),
-                    KeySink::CollectCanonicalSoA(store) => {
-                        if key == canonical_key_from_key(key) {
-                            store.push(key);
-                        }
-                    }
-                    KeySink::CountCanonical(count) => {
-                        if key == canonical_key_from_key(key) {
-                            **count += 1;
-                        }
-                    }
-                }
-            }
+        let base = board_bits | hand_bits;
+        // Sente to move (turn bit clear); gote only when collecting
+        // the full non-canonical space.
+        if legal_turns[SENTE as usize] {
+            push_key(keys, base);
+        }
+        if !canonical && legal_turns[GOTE as usize] {
+            push_key(keys, base | (1u128 << TURN_SHIFT));
         }
         return;
     }
     let r = remaining[kind_idx];
+    let sente_shift = 54 + HAND_OFFSET[kind_idx];
+    let gote_shift = sente_shift + HAND_BITS_PER_OWNER;
     for sente_hand in 0..=r {
-        let mut h = hands;
-        h[0][kind_idx] = sente_hand;
-        h[1][kind_idx] = r - sente_hand;
-        distribute_hands(board, remaining, kind_idx + 1, h, legal_turns, keys);
+        let bits = hand_bits
+            | ((sente_hand as u128) << sente_shift)
+            | (((r - sente_hand) as u128) << gote_shift);
+        distribute_hands(
+            board_bits,
+            remaining,
+            kind_idx + 1,
+            bits,
+            legal_turns,
+            canonical,
+            keys,
+        );
+    }
+}
+
+fn push_key(keys: &mut KeySink, key: u128) {
+    match keys {
+        KeySink::Collect(vec) => vec.push(key),
+        KeySink::CollectCanonicalSoA(store) => store.push(key),
+        KeySink::CountCanonical(count) => **count += 1,
+        KeySink::CollectStates(..) => unreachable!("states sink never receives keys"),
     }
 }
 
@@ -1319,8 +1474,19 @@ pub fn count_positions(material: [u8; 7]) -> usize {
 pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
     let timing = std::env::var_os("SH33_TIMING").is_some();
     let t0 = std::time::Instant::now();
+    // SH33_THREADS overrides the thread count (the VM reports more CPUs
+    // than it can actually use, and nested parallelism in `all` would
+    // multiply memory). Decided before enumeration, which parallelises
+    // over partial boards as well as edge generation.
+    let threads = std::env::var("SH33_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&t| t > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map(|t| t.get()).unwrap_or(1)
+        });
     let store = if canonical {
-        enumerate_canonical_store(material)
+        enumerate_canonical_store(material, threads)
     } else {
         let mut keys = enumerate_positions_canonical(material, false);
         keys.shrink_to_fit();
@@ -1358,17 +1524,7 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
     //   the reverse CSR through atomic cursors. Costs a second
     //   move-generation + index-lookup pass, peak ~35 B/position.
     //
-    // SH33_THREADS overrides the thread count (the VM reports more CPUs
-    // than it can actually use, and nested parallelism in `all` would
-    // multiply memory).
-    let threads = std::env::var("SH33_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&t| t > 0)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism().map(|t| t.get()).unwrap_or(1)
-        })
-        .min(n.max(1));
+    let threads = threads.min(n.max(1));
     let two_pass = match std::env::var("SH33_TWOPASS").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
@@ -1394,11 +1550,11 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
         seen.clear();
         legal_moves_into(&pos, move_buf);
         for &mv in move_buf.iter() {
-            let next = apply(&pos, mv);
+            let nk = next_key(&pos, k, mv);
             let next_key = if canonical {
-                canonical_key_from_key(next.key())
+                canonical_key_from_key(nk)
             } else {
-                next.key()
+                nk
             };
             if let Some(j) = index.get_store(next_key, all_keys) {
                 if !seen.contains(&j) {
@@ -1678,16 +1834,24 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
         eprintln!("[timing] perpetual classification done: {:.3}s", t0.elapsed().as_secs_f64());
     }
     // Materialise the public Vec<u128> keys (dropping the index first
-    // so the transient store+keys overlap stays below solve peak),
-    // then rebuild the index over them.
+    // so the transient store+keys overlap stays below solve peak).
+    // The Solution index is lazy, so no rebuild is needed here.
     drop(index);
     let mut keys = Vec::with_capacity(n);
     for i in 0..n {
         keys.push(store.get(i));
     }
     drop(store);
-    let index = KeyIndex::build_with(n, |i| keys[i]);
-    Solution { material, keys, index, value, dtm, perpetual, edges: total_edges, canonical }
+    Solution {
+        material,
+        keys,
+        index: std::sync::OnceLock::new(),
+        value,
+        dtm,
+        perpetual,
+        edges: total_edges,
+        canonical,
+    }
 }
 
 impl Solution {
@@ -1820,8 +1984,16 @@ impl Solution {
         if cursor != buf.len() {
             return Err(bad());
         }
-        let index = KeyIndex::build_with(keys.len(), |i| keys[i]);
-        Ok(Solution { material, keys, index, value, dtm, perpetual, edges: 0, canonical: true })
+        Ok(Solution {
+            material,
+            keys,
+            index: std::sync::OnceLock::new(),
+            value,
+            dtm,
+            perpetual,
+            edges: 0,
+            canonical: true,
+        })
     }
 }
 
@@ -2242,32 +2414,38 @@ fn rank_tables() -> &'static RankTables {
 fn canonical_key_from_key(key: u128) -> u128 {
     let board_bits = key & ((1u128 << 54) - 1);
     let high = key >> 54; // hands (42 bits) + turn (1 bit)
-    // Hands/turn with owners swapped: 21-bit hand blocks exchange,
-    // turn flips.
-    let hand_mask = (1u128 << HAND_BITS_PER_OWNER) - 1;
-    let swapped_high = ((high & hand_mask) << HAND_BITS_PER_OWNER)
-        | ((high >> HAND_BITS_PER_OWNER) & hand_mask)
-        | (((high >> (2 * HAND_BITS_PER_OWNER)) ^ 1) << (2 * HAND_BITS_PER_OWNER));
-
-    // Rotated board (square sq -> 8 - sq) and top-bottom flipped board
-    // (rank r -> 2 - r), both with owners swapped, via rank tables:
-    // rank order reverses, each rank transforms independently.
+    // The turn flag is the key's top bit and rotation/flip swap it,
+    // so the orbit minimum is decided by the turn first: with sente
+    // to move only identity vs mirror can win; with gote to move only
+    // the rotated vs flipped candidates (both sente to move) can.
+    // This skips half the rank-table lookups on the solver's hottest
+    // path (every successor of a canonical sente-to-move position is
+    // gote to move).
     let tables = rank_tables();
     let rank = |r: u32| ((board_bits >> (r * 18)) & 0x3_ffff) as usize;
     let (r0, r1, r2) = (rank(0), rank(1), rank(2));
-    let mirrored = tables.mirror[r0] as u128
-        | ((tables.mirror[r1] as u128) << 18)
-        | ((tables.mirror[r2] as u128) << 36);
+    if (key >> TURN_SHIFT) & 1 == 0 {
+        let mirrored = tables.mirror[r0] as u128
+            | ((tables.mirror[r1] as u128) << 18)
+            | ((tables.mirror[r2] as u128) << 36);
+        return key.min((high << 54) | mirrored);
+    }
+    // Hands/turn with owners swapped: 21-bit hand blocks exchange,
+    // turn flips (to sente).
+    let hand_mask = (1u128 << HAND_BITS_PER_OWNER) - 1;
+    let swapped_high = ((high & hand_mask) << HAND_BITS_PER_OWNER)
+        | ((high >> HAND_BITS_PER_OWNER) & hand_mask);
+    // Rotated board (square sq -> 8 - sq) and top-bottom flipped board
+    // (rank r -> 2 - r), both with owners swapped, via rank tables:
+    // rank order reverses, each rank transforms independently. Both
+    // candidates share `swapped_high`, so compare boards only.
     let flipped = tables.swap[r2] as u128
         | ((tables.swap[r1] as u128) << 18)
         | ((tables.swap[r0] as u128) << 36);
     let rotated = tables.mirror_swap[r2] as u128
         | ((tables.mirror_swap[r1] as u128) << 18)
         | ((tables.mirror_swap[r0] as u128) << 36);
-    let mirror_candidate = (high << 54) | mirrored;
-    let rotated_candidate = (swapped_high << 54) | rotated;
-    let flipped_candidate = (swapped_high << 54) | flipped;
-    key.min(mirror_candidate).min(rotated_candidate).min(flipped_candidate)
+    (swapped_high << 54) | flipped.min(rotated)
 }
 
 /// Canonical key under the symmetry group (see
@@ -2765,6 +2943,38 @@ mod tests {
                     assert_eq!(rotate_swap(&rotate_swap(&p)), p);
                     assert_eq!(flip_swap(&flip_swap(&p)), p);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn next_key_and_canonical_enumeration() {
+        // Incremental successor keys must equal repacking apply(), and
+        // canonical enumeration (sente-to-move only, no per-key
+        // canonical check) must produce exactly the canonical keys:
+        // every stored key is sente to move and canonical, and the
+        // count-only path agrees with the solver's space size.
+        for name in ["SP", "SSP", "RBP", "PPPP"] {
+            let material = material_from_str(name).unwrap();
+            assert_eq!(count_positions(material), solve(material).len(), "{name}");
+            for k in enumerate_positions(material) {
+                let p = Position::from_key(k);
+                for mv in legal_moves(&p) {
+                    assert_eq!(next_key(&p, k, mv), apply(&p, mv).key(), "{name} {}", p.to_sfen());
+                }
+            }
+            let store = enumerate_canonical_store(material, 2);
+            // Parallel enumeration must yield the same key set.
+            let single = enumerate_canonical_store(material, 1);
+            let mut a: Vec<u128> = (0..store.len()).map(|i| store.get(i)).collect();
+            let mut b: Vec<u128> = (0..single.len()).map(|i| single.get(i)).collect();
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a, b, "{name}: parallel enumeration key set differs");
+            for i in 0..store.len() {
+                let k = store.get(i);
+                assert_eq!((k >> TURN_SHIFT) & 1, 0, "{name}: canonical key not sente to move");
+                assert_eq!(k, canonical_key_from_key(k), "{name}: non-canonical key enumerated");
             }
         }
     }

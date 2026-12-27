@@ -1320,17 +1320,19 @@ fn enumerate_square(
         // same for every hand distribution of this board: a turn is
         // legal iff the side not to move is not in check. Dead pieces
         // and nifu are pruned during placement below.
-        let board_pos = Position { board: *board, hands: [[0; 7]; 2], turn: SENTE };
-        let sente_in_check = in_check(&board_pos, SENTE);
-        let gote_in_check = in_check(&board_pos, GOTE);
-        if sente_in_check && gote_in_check {
-            return;
-        }
         let mut board_bits: u128 = 0;
         for (i, &c) in board.iter().enumerate() {
             board_bits |= (c as u128) << (i * 6);
         }
+        // Mirror prune first: it rejects half the boards and is
+        // cheaper than the check tests.
         if canonical && mirror_board_bits(board_bits) < board_bits {
+            return;
+        }
+        let board_pos = Position { board: *board, hands: [[0; 7]; 2], turn: SENTE };
+        let sente_in_check = in_check(&board_pos, SENTE);
+        let gote_in_check = in_check(&board_pos, GOTE);
+        if sente_in_check && gote_in_check {
             return;
         }
         let legal_turns = [!gote_in_check, !sente_in_check];
@@ -2492,14 +2494,11 @@ pub fn adjudicate_repetition(history: &[(u128, u8, bool)]) -> Repetition {
 /// canonical representative is decided by the board field alone:
 /// canonical iff board_bits <= mirror_board_bits.
 fn mirror_board_bits(board_bits: u128) -> u128 {
-    // Square pairs (0,2), (3,5), (6,8) swap; centre column 1,4,7 stays.
-    let cell = |sq: u32| (board_bits >> (sq * 6)) & 0x3f;
-    let mut mirrored = board_bits & ((0x3fu128 << 6) | (0x3f << 24) | (0x3f << 42));
-    for (a, b) in [(0u32, 2u32), (3, 5), (6, 8)] {
-        mirrored |= cell(a) << (b * 6);
-        mirrored |= cell(b) << (a * 6);
-    }
-    mirrored
+    let tables = rank_tables();
+    let rank = |r: u32| ((board_bits >> (r * 18)) & 0x3_ffff) as usize;
+    tables.mirror[rank(0)] as u128
+        | ((tables.mirror[rank(1)] as u128) << 18)
+        | ((tables.mirror[rank(2)] as u128) << 36)
 }
 
 /// Swap the owner of a board cell (empty stays empty). The owner is

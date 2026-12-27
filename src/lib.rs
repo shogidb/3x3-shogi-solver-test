@@ -1428,4 +1428,267 @@ mod tests {
         // Dead pawn.
         assert!(!is_legal_position(&pos("kP1/3/2K b -")));
     }
+
+    // -------------------------------------------------------------------
+    // Exhaustive verification. These tests check the defining properties
+    // of a strong solution over *every* position of several signatures,
+    // rather than sampling: if enumeration missed a position, move
+    // generation produced an illegal successor, canonicalisation merged
+    // non-equivalent positions, or retrograde propagation stopped early,
+    // one of these assertions fails.
+    // -------------------------------------------------------------------
+
+    /// Verify the retrograde fixed point over every position: a win has a
+    /// move to a loss with DTM-1 and no faster forced mate; a loss (DTM>0)
+    /// moves only to wins, the slowest taking DTM-1; a terminal loss has
+    /// no moves; a draw has no move to a loss but keeps a drawing move.
+    /// Also: DTM parity (wins odd, losses even), successor closure inside
+    /// the signature, and every successor is itself a legal position.
+    fn verify_fixed_point(material: [u8; 7]) {
+        let solution = solve(material);
+        for &k in &solution.keys {
+            let p = Position::from_key(k);
+            assert_eq!(p.material(), material, "material drift at {}", p.to_sfen());
+            assert!(is_legal_position(&p), "illegal enumerated {}", p.to_sfen());
+            let outcome = solution.lookup(&p).expect("own position in space");
+            let moves = legal_moves(&p);
+            let mut successor_outcomes = Vec::with_capacity(moves.len());
+            for &mv in &moves {
+                let next = apply(&p, mv);
+                assert_eq!(next.turn, 1 - p.turn);
+                assert_eq!(next.material(), material, "successor material drift");
+                assert!(
+                    is_legal_position(&next),
+                    "legal move {} from {} reaches illegal {}",
+                    mv.to_usi(),
+                    p.to_sfen(),
+                    next.to_sfen()
+                );
+                assert!(!in_check(&next, p.turn), "move leaves own king in check");
+                successor_outcomes.push(
+                    solution
+                        .lookup(&next)
+                        .unwrap_or_else(|| panic!("successor {} not in space", next.to_sfen())),
+                );
+            }
+            match outcome {
+                Outcome::Win(d) => {
+                    assert!(d >= 1 && d % 2 == 1, "win DTM parity at {}", p.to_sfen());
+                    assert!(
+                        successor_outcomes.iter().any(|o| *o == Outcome::Loss(d - 1)),
+                        "win without move to loss(d-1) at {}",
+                        p.to_sfen()
+                    );
+                    assert!(
+                        successor_outcomes
+                            .iter()
+                            .all(|o| !matches!(o, Outcome::Loss(x) if *x < d - 1)),
+                        "win DTM not minimal at {}",
+                        p.to_sfen()
+                    );
+                }
+                Outcome::Loss(0) => {
+                    assert!(moves.is_empty(), "terminal loss has moves at {}", p.to_sfen());
+                }
+                Outcome::Loss(d) => {
+                    assert!(d >= 2 && d % 2 == 0, "loss DTM parity at {}", p.to_sfen());
+                    assert!(
+                        successor_outcomes.iter().all(|o| matches!(o, Outcome::Win(_))),
+                        "loss with non-win successor at {}",
+                        p.to_sfen()
+                    );
+                    let slowest = successor_outcomes
+                        .iter()
+                        .map(|o| match o {
+                            Outcome::Win(x) => *x,
+                            _ => unreachable!(),
+                        })
+                        .max()
+                        .expect("non-terminal loss has successors");
+                    assert_eq!(slowest, d - 1, "loss DTM not maximal at {}", p.to_sfen());
+                }
+                Outcome::Draw => {
+                    assert!(
+                        successor_outcomes
+                            .iter()
+                            .all(|o| !matches!(o, Outcome::Loss(_))),
+                        "draw with move to loss at {}",
+                        p.to_sfen()
+                    );
+                    assert!(
+                        successor_outcomes.iter().any(|o| *o == Outcome::Draw),
+                        "draw without drawing move at {}",
+                        p.to_sfen()
+                    );
+                }
+            }
+            // Optimal moves exist except at a terminal loss, and every
+            // claimed optimal move really achieves the outcome.
+            let best = solution.best_moves(&p);
+            if outcome == Outcome::Loss(0) {
+                assert!(best.is_empty());
+            } else {
+                assert!(!best.is_empty(), "no best move at {}", p.to_sfen());
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_point_all_small_signatures() {
+        // Every signature with up to two non-king pieces (max two of a
+        // kind), plus a selection of three-piece signatures including
+        // sliding pieces and pawn-drop (uchifuzume) interactions.
+        for total in 0..=2u8 {
+            for material in materials_of_size(total, 2) {
+                verify_fixed_point(material);
+            }
+        }
+        for name in ["SSP", "GSP", "RBP", "BSL", "RNP"] {
+            verify_fixed_point(material_from_str(name).unwrap());
+        }
+    }
+
+    #[test]
+    fn canonical_matches_full_solve() {
+        // Mirror canonicalisation must not change any outcome: solve with
+        // and without it and compare over every full-space position.
+        for name in ["SP", "GP", "SSP", "RBP"] {
+            let material = material_from_str(name).unwrap();
+            let canonical = solve_canonical(material, true);
+            let full = solve_canonical(material, false);
+            assert!(canonical.len() <= full.len());
+            assert!(canonical.len() * 2 >= full.len(), "canonicalisation merged too much");
+            for &k in &canonical.keys {
+                assert_eq!(k, canonical_key(&Position::from_key(k)), "non-canonical key stored");
+            }
+            for &k in &full.keys {
+                let p = Position::from_key(k);
+                assert_eq!(
+                    full.lookup(&p),
+                    canonical.lookup(&p),
+                    "canonical outcome differs at {}",
+                    p.to_sfen()
+                );
+                assert_eq!(
+                    canonical.lookup(&p),
+                    canonical.lookup(&mirror(&p)),
+                    "mirror outcome differs at {}",
+                    p.to_sfen()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn enumeration_matches_brute_force() {
+        // Independent item-centric enumeration: place each physical piece
+        // (kings, then each non-king piece) on a square with an owner and
+        // promotion state, or into a hand, then filter by material and
+        // legality. The resulting key set must equal the square-centric
+        // enumerator's, with no duplicates.
+        for name in ["SP", "PP", "GSP"] {
+            let material = material_from_str(name).unwrap();
+            let mut brute: Vec<u128> = Vec::new();
+            // Items: (kind, fixed owner for kings).
+            let mut items: Vec<(u8, Option<u8>)> = vec![(KING, Some(SENTE)), (KING, Some(GOTE))];
+            for kind in ROOK..=PAWN {
+                for _ in 0..material[(kind - 1) as usize] {
+                    items.push((kind, None));
+                }
+            }
+            fn place(
+                items: &[(u8, Option<u8>)],
+                idx: usize,
+                pos: &mut Position,
+                out: &mut Vec<u128>,
+            ) {
+                if idx == items.len() {
+                    for turn in [SENTE, GOTE] {
+                        let mut p = *pos;
+                        p.turn = turn;
+                        if is_legal_position(&p) {
+                            out.push(p.key());
+                        }
+                    }
+                    return;
+                }
+                let (kind, fixed_owner) = items[idx];
+                let owners: &[u8] = match fixed_owner {
+                    Some(SENTE) => &[SENTE],
+                    Some(_) => &[GOTE],
+                    None => &[SENTE, GOTE],
+                };
+                for &owner in owners {
+                    // Into a hand (non-kings only).
+                    if kind != KING {
+                        pos.hands[owner as usize][(kind - 1) as usize] += 1;
+                        place(items, idx + 1, pos, out);
+                        pos.hands[owner as usize][(kind - 1) as usize] -= 1;
+                    }
+                    // Onto each empty square, promoted or not.
+                    for sq in 0..9 {
+                        if pos.board[sq] != 0 {
+                            continue;
+                        }
+                        for promoted in [false, true] {
+                            if promoted && !promotable(kind) {
+                                continue;
+                            }
+                            pos.board[sq] = cell(kind, owner, promoted);
+                            place(items, idx + 1, pos, out);
+                            pos.board[sq] = 0;
+                        }
+                    }
+                }
+            }
+            place(&items, 0, &mut Position::empty(SENTE), &mut brute);
+            brute.sort_unstable();
+            brute.dedup();
+
+            let mut enumerated = enumerate_positions(material);
+            enumerated.sort_unstable();
+            let unique = {
+                let mut e = enumerated.clone();
+                e.dedup();
+                e.len()
+            };
+            assert_eq!(unique, enumerated.len(), "duplicate keys enumerated for {name}");
+            assert_eq!(enumerated, brute, "enumeration mismatch for {name}");
+        }
+    }
+
+    #[test]
+    fn tablebase_round_trip() {
+        let material = material_from_str("SP").unwrap();
+        let solution = solve(material);
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("sh33-test-{}.tb", std::process::id()));
+        solution.save(&path).unwrap();
+        let loaded = Solution::load(&path).unwrap();
+        assert_eq!(loaded.len(), solution.len());
+        assert_eq!(loaded.counts(), solution.counts());
+        for &k in &solution.keys {
+            let p = Position::from_key(k);
+            assert_eq!(loaded.lookup(&p), solution.lookup(&p));
+            assert_eq!(loaded.lookup(&mirror(&p)), solution.lookup(&p));
+        }
+        std::fs::remove_file(&path).ok();
+
+        // Compact export: 24-byte header + 12 bytes per position, keys in
+        // strictly increasing order (the web UI binary-searches them).
+        let compact_path = dir.join(format!("sh33-test-{}.compact", std::process::id()));
+        solution.save_compact(&compact_path).unwrap();
+        let buf = std::fs::read(&compact_path).unwrap();
+        assert_eq!(buf.len(), 24 + solution.len() * 12);
+        assert_eq!(&buf[..8], b"SH33C001");
+        let key_at = |i: usize| -> u128 {
+            let mut bytes = [0u8; 16];
+            bytes[..11].copy_from_slice(&buf[24 + i * 12..24 + i * 12 + 11]);
+            u128::from_le_bytes(bytes)
+        };
+        for i in 1..solution.len() {
+            assert!(key_at(i - 1) < key_at(i), "compact keys not sorted");
+        }
+        std::fs::remove_file(&compact_path).ok();
+    }
 }

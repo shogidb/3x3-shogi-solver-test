@@ -1599,7 +1599,7 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
     let two_pass = match std::env::var("SH33_TWOPASS").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
-        _ => n > 110_000_000,
+        _ => n > 135_000_000,
     };
     // Many small chunks pulled from a shared counter, so a thread that
     // finishes a cheap region takes more work instead of idling while
@@ -2026,36 +2026,106 @@ impl Solution {
         let n = self.keys.len();
         let mut order: Vec<u32> = (0..n as u32).collect();
         let mut aux = vec![0u32; n];
-        msd_sort(&mut order, &mut aux, &self.keys, 81);
+        if n >= 1_000_000 {
+            // Bucket by the top digit first, then sort the two halves
+            // (split at a bucket boundary) in parallel.
+            let mut counts = vec![0u32; 1 << 16];
+            for &k in &self.keys {
+                counts[(k >> 81) as usize] += 1;
+            }
+            let mut starts = vec![0u32; (1 << 16) + 1];
+            for i in 0..(1 << 16) {
+                starts[i + 1] = starts[i] + counts[i];
+            }
+            let mut cursor = starts[..(1 << 16)].to_vec();
+            for (i, &k) in self.keys.iter().enumerate() {
+                let b = (k >> 81) as usize;
+                aux[cursor[b] as usize] = i as u32;
+                cursor[b] += 1;
+            }
+            order.copy_from_slice(&aux);
+            let mid_bucket = (0..(1 << 16))
+                .find(|&b| starts[b] as usize >= n / 2)
+                .unwrap_or(1 << 16);
+            let mid = starts[mid_bucket] as usize;
+            let (order_lo, order_hi) = order.split_at_mut(mid);
+            let (aux_lo, aux_hi) = aux.split_at_mut(mid);
+            let keys = &self.keys;
+            let starts_ref = &starts;
+            // Each top-digit bucket must be sorted separately (the
+            // halves contain whole buckets; sorting a whole half by
+            // lower digits would mix them).
+            let sort_buckets = |order: &mut [u32],
+                                aux: &mut [u32],
+                                base: usize,
+                                buckets: std::ops::Range<usize>| {
+                for b in buckets {
+                    let lo = starts_ref[b] as usize - base;
+                    let hi = starts_ref[b + 1] as usize - base;
+                    if hi - lo > 1 {
+                        msd_sort(&mut order[lo..hi], &mut aux[lo..hi], keys, 65);
+                    }
+                }
+            };
+            std::thread::scope(|scope| {
+                let handle =
+                    scope.spawn(move || sort_buckets(order_lo, aux_lo, 0, 0..mid_bucket));
+                sort_buckets(order_hi, aux_hi, mid, mid_bucket..(1 << 16));
+                handle.join().unwrap();
+            });
+        } else {
+            msd_sort(&mut order, &mut aux, &self.keys, 81);
+        }
         drop(aux);
         if timing {
             eprintln!("[timing] save sort: {:.3}s", t_save.elapsed().as_secs_f64());
         }
-        let mut buf = Vec::with_capacity(24 + self.keys.len() * 3);
+        // Encode the two streams in parallel halves (key deltas need
+        // only the previous key at the split point).
+        let mid = order.len() / 2;
+        let (order_lo, order_hi) = order.split_at(mid);
+        let prev_mid = if mid > 0 {
+            self.keys[order_lo[mid - 1] as usize]
+        } else {
+            0
+        };
+        let encode = |slice: &[u32], mut prev: u128| -> (Vec<u8>, Vec<u8>) {
+            let mut key_stream = Vec::with_capacity(slice.len() * 2);
+            let mut code_stream = Vec::with_capacity(slice.len());
+            for &i in slice {
+                let i = i as usize;
+                write_varint(&mut key_stream, self.keys[i] - prev);
+                prev = self.keys[i];
+                let code: u128 = match self.value[i] {
+                    0 => match self.perpetual[i] {
+                        1 => 1,
+                        -1 => 2,
+                        _ => 0,
+                    },
+                    // code = dtm + 3 (dtm 0 loss must not collide with
+                    // code 2); win dtm is odd, loss dtm even.
+                    _ => self.dtm[i] as u128 + 3,
+                };
+                write_varint(&mut code_stream, code);
+            }
+            (key_stream, code_stream)
+        };
+        let ((keys_lo, codes_lo), (keys_hi, codes_hi)) = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| encode(order_lo, 0));
+            let hi = encode(order_hi, prev_mid);
+            (handle.join().unwrap(), hi)
+        });
+        let mut buf = Vec::with_capacity(
+            24 + keys_lo.len() + keys_hi.len() + codes_lo.len() + codes_hi.len(),
+        );
         buf.extend_from_slice(b"SH33C003");
         buf.extend_from_slice(&self.material);
         buf.push(0);
         buf.extend_from_slice(&(self.keys.len() as u64).to_le_bytes());
-        let mut prev: u128 = 0;
-        for &i in &order {
-            let i = i as usize;
-            write_varint(&mut buf, self.keys[i] - prev);
-            prev = self.keys[i];
-        }
-        for &i in &order {
-            let i = i as usize;
-            let code: u128 = match self.value[i] {
-                0 => match self.perpetual[i] {
-                    1 => 1,
-                    -1 => 2,
-                    _ => 0,
-                },
-                // code = dtm + 3 (dtm 0 loss must not collide with
-                // code 2); win dtm is odd, loss dtm even.
-                _ => self.dtm[i] as u128 + 3,
-            };
-            write_varint(&mut buf, code);
-        }
+        buf.extend_from_slice(&keys_lo);
+        buf.extend_from_slice(&keys_hi);
+        buf.extend_from_slice(&codes_lo);
+        buf.extend_from_slice(&codes_hi);
         if timing {
             eprintln!("[timing] save encode: {:.3}s", t_save.elapsed().as_secs_f64());
         }

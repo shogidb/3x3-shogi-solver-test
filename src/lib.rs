@@ -21,8 +21,7 @@
 //! has 29 possibilities (empty, or 14 piece forms x 2 owners), so the
 //! board alone has 29^9 \u2248 1.45e13 configurations before hands.
 
-use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
+
 
 pub const SENTE: u8 = 0;
 pub const GOTE: u8 = 1;
@@ -275,7 +274,7 @@ fn on_board(file: i32, rank: i32) -> bool {
 
 /// Step offsets (df, dr) from sente's perspective; dr is negated for gote.
 /// Forward for sente is dr = -1.
-fn step_offsets(kind: u8, promoted: bool) -> &'static [(i32, i32)] {
+const fn step_offsets(kind: u8, promoted: bool) -> &'static [(i32, i32)] {
     const KING_STEPS: &[(i32, i32)] = &[
         (-1, -1), (0, -1), (1, -1),
         (-1, 0),           (1, 0),
@@ -325,6 +324,47 @@ fn slide_dirs(kind: u8, _promoted: bool) -> &'static [(i32, i32)] {
     }
 }
 
+/// Precomputed step-attack masks: [kind][promoted][owner][square].
+/// Sliding attacks (rook/bishop/lance) still walk rays at runtime.
+const STEP_MASKS: [[[[u16; 9]; 2]; 2]; 8] = build_step_masks();
+
+const fn build_step_masks() -> [[[[u16; 9]; 2]; 2]; 8] {
+    let mut table = [[[[0u16; 9]; 2]; 2]; 8];
+    let mut kind = 0usize;
+    while kind < 8 {
+        let mut promoted = 0usize;
+        while promoted < 2 {
+            let offsets = step_offsets(kind as u8, promoted == 1);
+            let mut owner = 0usize;
+            while owner < 2 {
+                let sign: i32 = if owner == 0 { 1 } else { -1 };
+                let mut sq = 0usize;
+                while sq < 9 {
+                    let f = (sq % 3) as i32;
+                    let r = (sq / 3) as i32;
+                    let mut mask = 0u16;
+                    let mut i = 0usize;
+                    while i < offsets.len() {
+                        let (df, dr) = offsets[i];
+                        let nf = f + df;
+                        let nr = r + dr * sign;
+                        if nf >= 0 && nf < 3 && nr >= 0 && nr < 3 {
+                            mask |= 1 << (nr * 3 + nf);
+                        }
+                        i += 1;
+                    }
+                    table[kind][promoted][owner][sq] = mask;
+                    sq += 1;
+                }
+                owner += 1;
+            }
+            promoted += 1;
+        }
+        kind += 1;
+    }
+    table
+}
+
 /// Bitboard of squares attacked by the piece on `sq`, given total occupancy.
 pub fn attack_mask(pos: &Position, sq: usize) -> u16 {
     attack_mask_with_occupancy(pos, sq, pos.occupancy(SENTE) | pos.occupancy(GOTE))
@@ -338,28 +378,40 @@ fn attack_mask_with_occupancy(pos: &Position, sq: usize, occupancy: u16) -> u16 
     let kind = cell_kind(c);
     let owner = cell_owner(c);
     let promoted = cell_promoted(c);
-    let sign = if owner == SENTE { 1 } else { -1 };
-    let (f, r) = (file_of(sq), rank_of(sq));
-    let mut mask = 0u16;
-    for &(df, dr) in step_offsets(kind, promoted) {
-        let (nf, nr) = (f + df, r + dr * sign);
-        if on_board(nf, nr) {
-            mask |= 1 << (nr * 3 + nf);
-        }
-    }
-    for &(df, dr) in slide_dirs(kind, promoted) {
-        let (mut nf, mut nr) = (f + df, r + dr * sign);
-        while on_board(nf, nr) {
-            let target = (nr * 3 + nf) as usize;
-            mask |= 1 << target;
-            if occupancy & (1 << target) != 0 {
-                break;
+    let mut mask = STEP_MASKS[kind as usize][promoted as usize][owner as usize][sq];
+    let dirs = slide_dirs(kind, promoted);
+    if !dirs.is_empty() {
+        let sign = if owner == SENTE { 1 } else { -1 };
+        let (f, r) = (file_of(sq), rank_of(sq));
+        for &(df, dr) in dirs {
+            let (mut nf, mut nr) = (f + df, r + dr * sign);
+            while on_board(nf, nr) {
+                let target = (nr * 3 + nf) as usize;
+                mask |= 1 << target;
+                if occupancy & (1 << target) != 0 {
+                    break;
+                }
+                nf += df;
+                nr += dr * sign;
             }
-            nf += df;
-            nr += dr * sign;
         }
     }
     mask
+}
+
+/// Is `target` attacked by any piece of `by_owner`? Early-exits on the
+/// first attacker, unlike `attacked_by` which builds the full mask.
+fn is_square_attacked(pos: &Position, target: usize, by_owner: u8, occupancy: u16) -> bool {
+    let bit = 1u16 << target;
+    for sq in 0..9usize {
+        let c = pos.board[sq];
+        if c != 0 && cell_owner(c) == by_owner {
+            if attack_mask_with_occupancy(pos, sq, occupancy) & bit != 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// All squares attacked by `owner` (bitboard).
@@ -377,7 +429,12 @@ pub fn attacked_by(pos: &Position, owner: u8) -> u16 {
 
 pub fn in_check(pos: &Position, owner: u8) -> bool {
     match pos.king_square(owner) {
-        Some(ksq) => attacked_by(pos, 1 - owner) & (1 << ksq) != 0,
+        Some(ksq) => is_square_attacked(
+            pos,
+            ksq,
+            1 - owner,
+            pos.occupancy(SENTE) | pos.occupancy(GOTE),
+        ),
         None => false,
     }
 }
@@ -476,18 +533,45 @@ pub fn legal_moves(pos: &Position) -> Vec<Move> {
     legal_moves_inner(pos, 0)
 }
 
+/// Per-position facts shared by every legality test, computed once
+/// instead of once per move.
+struct MoveContext {
+    mover_king: Option<usize>,
+    enemy_king: Option<usize>,
+    occupancy: u16,
+    in_check: bool,
+}
+
+impl MoveContext {
+    fn new(pos: &Position) -> Self {
+        let occupancy = pos.occupancy(SENTE) | pos.occupancy(GOTE);
+        let mover_king = pos.king_square(pos.turn);
+        let in_check = match mover_king {
+            Some(ksq) => is_square_attacked(pos, ksq, 1 - pos.turn, occupancy),
+            None => false,
+        };
+        MoveContext {
+            mover_king,
+            enemy_king: pos.king_square(1 - pos.turn),
+            occupancy,
+            in_check,
+        }
+    }
+}
+
 fn legal_moves_into(pos: &Position, buf: &mut Vec<Move>) {
-    pseudo_moves_into(pos, buf);
-    buf.retain(|&mv| move_is_legal(pos, mv, 0));
+    let ctx = MoveContext::new(pos);
+    pseudo_moves_into(pos, buf, ctx.enemy_king);
+    buf.retain(|&mv| move_is_legal(pos, mv, 0, &ctx));
 }
 
 fn pseudo_moves(pos: &Position) -> Vec<Move> {
     let mut moves = Vec::with_capacity(32);
-    pseudo_moves_into(pos, &mut moves);
+    pseudo_moves_into(pos, &mut moves, pos.king_square(1 - pos.turn));
     moves
 }
 
-fn pseudo_moves_into(pos: &Position, moves: &mut Vec<Move>) {
+fn pseudo_moves_into(pos: &Position, moves: &mut Vec<Move>, enemy_king: Option<usize>) {
     moves.clear();
     let mover = pos.turn;
     let own = pos.occupancy(mover);
@@ -504,7 +588,7 @@ fn pseudo_moves_into(pos: &Position, moves: &mut Vec<Move>) {
         let promoted = cell_promoted(c);
         let mut targets = attack_mask_with_occupancy(pos, from, occupancy) & !own;
         // The enemy king is never captured; checkmate ends the game first.
-        if let Some(eksq) = pos.king_square(1 - mover) {
+        if let Some(eksq) = enemy_king {
             targets &= !(1 << eksq);
         }
         while targets != 0 {
@@ -528,6 +612,15 @@ fn pseudo_moves_into(pos: &Position, moves: &mut Vec<Move>) {
 
     // Drops.
     let occupied = own | enemy;
+    // Files already holding an unpromoted own pawn (nifu), computed once.
+    let mut pawn_files = 0u8;
+    if pos.hands[mover as usize][(PAWN - 1) as usize] > 0 {
+        for (sq, &c) in pos.board.iter().enumerate() {
+            if c != 0 && cell_kind(c) == PAWN && cell_owner(c) == mover && !cell_promoted(c) {
+                pawn_files |= 1 << file_of(sq);
+            }
+        }
+    }
     for kind in ROOK..=PAWN {
         if pos.hands[mover as usize][(kind - 1) as usize] == 0 {
             continue;
@@ -539,29 +632,40 @@ fn pseudo_moves_into(pos: &Position, moves: &mut Vec<Move>) {
             if is_dead_square(kind, mover, to) {
                 continue;
             }
-            if kind == PAWN {
-                // Nifu: an unpromoted own pawn already on this file.
-                let file = file_of(to);
-                let nifu = (0..3).any(|rank| {
-                    let c = pos.board[rank * 3 + file as usize];
-                    c != 0
-                        && cell_kind(c) == PAWN
-                        && cell_owner(c) == mover
-                        && !cell_promoted(c)
-                });
-                if nifu {
-                    continue;
-                }
+            if kind == PAWN && pawn_files & (1 << file_of(to)) != 0 {
+                continue;
             }
             moves.push(Move { from: None, to, kind, promote: false });
         }
     }
 }
 
-fn move_is_legal(pos: &Position, mv: Move, uchifuzume_depth: u32) -> bool {
+fn move_is_legal(pos: &Position, mv: Move, uchifuzume_depth: u32, ctx: &MoveContext) -> bool {
     let mover = pos.turn;
-    let next = apply(pos, mv);
-    if in_check(&next, mover) {
+    // King safety. A drop only adds a blocker, so when the mover is not
+    // currently in check a drop cannot expose the king. Board moves (and
+    // any move while in check) need the attacked test on the next board.
+    let king_safe = if mv.is_drop() && !ctx.in_check {
+        true
+    } else {
+        let next = apply(pos, mv);
+        let king_sq = if mv.kind == KING {
+            Some(mv.to)
+        } else {
+            ctx.mover_king
+        };
+        match king_sq {
+            Some(ksq) => {
+                let mut occupancy = ctx.occupancy | (1 << mv.to);
+                if let Some(from) = mv.from {
+                    occupancy &= !(1 << from);
+                }
+                !is_square_attacked(&next, ksq, 1 - mover, occupancy)
+            }
+            None => true,
+        }
+    };
+    if !king_safe {
         return false;
     }
     if mv.is_drop() && mv.kind == PAWN && uchifuzume_depth < 8 {
@@ -570,8 +674,8 @@ fn move_is_legal(pos: &Position, mv: Move, uchifuzume_depth: u32) -> bool {
         // skip the evasion search entirely.
         let ahead_rank = rank_of(mv.to) + if mover == SENTE { -1 } else { 1 };
         let gives_check = on_board(file_of(mv.to), ahead_rank)
-            && pos.king_square(1 - mover) == Some((ahead_rank * 3 + file_of(mv.to)) as usize);
-        if gives_check && !has_legal_move(&next, uchifuzume_depth + 1) {
+            && ctx.enemy_king == Some((ahead_rank * 3 + file_of(mv.to)) as usize);
+        if gives_check && !has_legal_move(&apply(pos, mv), uchifuzume_depth + 1) {
             return false;
         }
     }
@@ -579,15 +683,17 @@ fn move_is_legal(pos: &Position, mv: Move, uchifuzume_depth: u32) -> bool {
 }
 
 fn has_legal_move(pos: &Position, uchifuzume_depth: u32) -> bool {
+    let ctx = MoveContext::new(pos);
     pseudo_moves(pos)
         .into_iter()
-        .any(|mv| move_is_legal(pos, mv, uchifuzume_depth))
+        .any(|mv| move_is_legal(pos, mv, uchifuzume_depth, &ctx))
 }
 
 fn legal_moves_inner(pos: &Position, uchifuzume_depth: u32) -> Vec<Move> {
+    let ctx = MoveContext::new(pos);
     pseudo_moves(pos)
         .into_iter()
-        .filter(|&mv| move_is_legal(pos, mv, uchifuzume_depth))
+        .filter(|&mv| move_is_legal(pos, mv, uchifuzume_depth, &ctx))
         .collect()
 }
 
@@ -632,27 +738,55 @@ pub fn is_legal_position(pos: &Position) -> bool {
 // Retrograde analysis
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct SimpleHasher(u64);
-impl Hasher for SimpleHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            self.0 ^= self.0 >> 29;
+/// Open-addressing key -> index table (linear probing, load <= 1/2).
+/// Much leaner than a general HashMap for millions of u128 keys: one
+/// u32 slot per entry, keys themselves live in `Solution::keys`.
+struct KeyIndex {
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+const EMPTY_SLOT: u32 = u32::MAX;
+
+fn hash_key(key: u128) -> u64 {
+    // splitmix64 finaliser over the folded key.
+    let mut x = (key as u64) ^ ((key >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x
+}
+
+impl KeyIndex {
+    fn build(keys: &[u128]) -> Self {
+        let capacity = (keys.len() * 2).max(16).next_power_of_two();
+        let mut index = KeyIndex { slots: vec![EMPTY_SLOT; capacity], mask: capacity - 1 };
+        for (i, &k) in keys.iter().enumerate() {
+            let mut slot = (hash_key(k) as usize) & index.mask;
+            while index.slots[slot] != EMPTY_SLOT {
+                slot = (slot + 1) & index.mask;
+            }
+            index.slots[slot] = i as u32;
+        }
+        index
+    }
+
+    fn get(&self, key: u128, keys: &[u128]) -> Option<u32> {
+        let mut slot = (hash_key(key) as usize) & self.mask;
+        loop {
+            let idx = self.slots[slot];
+            if idx == EMPTY_SLOT {
+                return None;
+            }
+            if keys[idx as usize] == key {
+                return Some(idx);
+            }
+            slot = (slot + 1) & self.mask;
         }
     }
-    fn write_u128(&mut self, n: u128) {
-        let mut x = (n as u64) ^ ((n >> 64) as u64);
-        x ^= x >> 33;
-        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        x ^= x >> 33;
-        self.0 = x;
-    }
-    fn finish(&self) -> u64 {
-        self.0
-    }
 }
-type KeyMap = HashMap<u128, u32, BuildHasherDefault<SimpleHasher>>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Outcome {
@@ -667,7 +801,7 @@ pub enum Outcome {
 pub struct Solution {
     pub material: [u8; 7],
     pub keys: Vec<u128>,
-    index: KeyMap,
+    index: KeyIndex,
     /// 1 = win for side to move, -1 = loss, 0 = draw.
     pub value: Vec<i8>,
     /// Distance to mate in plies; -1 for draws.
@@ -689,7 +823,7 @@ impl Solution {
         } else {
             pos.key()
         };
-        let &idx = self.index.get(&key)?;
+        let idx = self.index.get(key, &self.keys)?;
         Some(match self.value[idx as usize] {
             1 => Outcome::Win(self.dtm[idx as usize]),
             -1 => Outcome::Loss(self.dtm[idx as usize]),
@@ -736,7 +870,16 @@ impl Solution {
 }
 
 /// Enumerate every legal position with the given material signature.
+#[cfg(test)]
 fn enumerate_positions(material: [u8; 7]) -> Vec<u128> {
+    enumerate_positions_canonical(material, false)
+}
+
+/// With `canonical`, boards whose mirror image is smaller are pruned
+/// before hand distribution: the canonical representative of a position
+/// is decided by its board field alone (hands/turn are mirror-invariant
+/// and sit above the board bits in the key), so this halves the work.
+fn enumerate_positions_canonical(material: [u8; 7], canonical: bool) -> Vec<u128> {
     let total: u32 = material.iter().map(|&n| n as u32).sum();
     let mut keys = Vec::new();
     let mut board = [0u8; 9];
@@ -749,6 +892,7 @@ fn enumerate_positions(material: [u8; 7]) -> Vec<u128> {
         0,
         total,
         material,
+        canonical,
         &mut keys,
     );
     keys
@@ -763,15 +907,37 @@ fn enumerate_square(
     board_pieces: u32,
     total: u32,
     material: [u8; 7],
+    canonical: bool,
     keys: &mut Vec<u128>,
 ) {
     if sq == 9 {
         if !(kings[0] && kings[1]) {
             return;
         }
+        // Board-level legality, decided once per board. Attacks depend
+        // only on the board, never on hands, so the legal turns are the
+        // same for every hand distribution of this board: a turn is
+        // legal iff the side not to move is not in check. Dead pieces
+        // and nifu are pruned during placement below.
+        let board_pos = Position { board: *board, hands: [[0; 7]; 2], turn: SENTE };
+        let sente_in_check = in_check(&board_pos, SENTE);
+        let gote_in_check = in_check(&board_pos, GOTE);
+        if sente_in_check && gote_in_check {
+            return;
+        }
+        if canonical {
+            let mut board_bits: u128 = 0;
+            for (i, &c) in board.iter().enumerate() {
+                board_bits |= (c as u128) << (i * 6);
+            }
+            if mirror_board_bits(board_bits) < board_bits {
+                return;
+            }
+        }
+        let legal_turns = [!gote_in_check, !sente_in_check];
         // Distribute the remaining material between the two hands.
         let remaining: [u8; 7] = std::array::from_fn(|i| material[i] - board_counts[i]);
-        distribute_hands(board, remaining, 0, [[0; 7]; 2], keys);
+        distribute_hands(board, remaining, 0, [[0; 7]; 2], legal_turns, keys);
         return;
     }
     let squares_left = 9 - sq;
@@ -781,14 +947,46 @@ fn enumerate_square(
     }
     // Empty.
     board[sq] = 0;
-    enumerate_square(sq + 1, board, board_counts, kings, board_pieces, total, material, keys);
-    // Kings.
+    enumerate_square(
+        sq + 1,
+        board,
+        board_counts,
+        kings,
+        board_pieces,
+        total,
+        material,
+        canonical,
+        keys,
+    );
+    // Kings. Adjacent kings attack each other, so both would be in
+    // check and the board illegal; prune that placement now.
     for owner in [SENTE, GOTE] {
         if !kings[owner as usize] {
+            let enemy_king_adjacent = kings[1 - owner as usize]
+                && (0..9).any(|other| {
+                    let c = board[other];
+                    c != 0
+                        && cell_kind(c) == KING
+                        && (file_of(other) - file_of(sq)).abs() <= 1
+                        && (rank_of(other) - rank_of(sq)).abs() <= 1
+                });
+            if enemy_king_adjacent {
+                continue;
+            }
             board[sq] = cell(KING, owner, false);
             let mut k = kings;
             k[owner as usize] = true;
-            enumerate_square(sq + 1, board, board_counts, k, board_pieces, total, material, keys);
+            enumerate_square(
+                sq + 1,
+                board,
+                board_counts,
+                k,
+                board_pieces,
+                total,
+                material,
+                canonical,
+                keys,
+            );
         }
     }
     // Other pieces.
@@ -805,6 +1003,20 @@ fn enumerate_square(
                     if !promoted && is_dead_square(kind, owner, sq) {
                         continue;
                     }
+                    if kind == PAWN && !promoted {
+                        // Nifu prune: own unpromoted pawn already on file.
+                        let file = file_of(sq);
+                        let nifu = (0..3).any(|rank| {
+                            let c = board[rank * 3 + file as usize];
+                            c != 0
+                                && cell_kind(c) == PAWN
+                                && cell_owner(c) == owner
+                                && !cell_promoted(c)
+                        });
+                        if nifu {
+                            continue;
+                        }
+                    }
                     board[sq] = cell(kind, owner, promoted);
                     board_counts[(kind - 1) as usize] += 1;
                     enumerate_square(
@@ -815,6 +1027,7 @@ fn enumerate_square(
                         board_pieces + 1,
                         total,
                         material,
+                        canonical,
                         keys,
                     );
                     board_counts[(kind - 1) as usize] -= 1;
@@ -830,12 +1043,13 @@ fn distribute_hands(
     remaining: [u8; 7],
     kind_idx: usize,
     hands: [[u8; 7]; 2],
+    legal_turns: [bool; 2],
     keys: &mut Vec<u128>,
 ) {
     if kind_idx == 7 {
         for turn in [SENTE, GOTE] {
-            let pos = Position { board: *board, hands, turn };
-            if is_legal_position(&pos) {
+            if legal_turns[turn as usize] {
+                let pos = Position { board: *board, hands, turn };
                 keys.push(pos.key());
             }
         }
@@ -846,7 +1060,7 @@ fn distribute_hands(
         let mut h = hands;
         h[0][kind_idx] = sente_hand;
         h[1][kind_idx] = r - sente_hand;
-        distribute_hands(board, remaining, kind_idx + 1, h, keys);
+        distribute_hands(board, remaining, kind_idx + 1, h, legal_turns, keys);
     }
 }
 
@@ -873,38 +1087,53 @@ pub fn solve(material: [u8; 7]) -> Solution {
 pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
     let timing = std::env::var_os("SH33_TIMING").is_some();
     let t0 = std::time::Instant::now();
-    let mut keys = enumerate_positions(material);
-    if canonical {
-        keys.retain(|&k| k == canonical_key(&Position::from_key(k)));
-    }
+    let keys = enumerate_positions_canonical(material, canonical);
     if timing {
         eprintln!("[timing] enumerate {} positions: {:.3}s", keys.len(), t0.elapsed().as_secs_f64());
     }
     let n = keys.len();
-    let mut index: KeyMap = HashMap::default();
-    index.reserve(n * 2);
-    for (i, &k) in keys.iter().enumerate() {
-        index.insert(k, i as u32);
-    }
+    let index = KeyIndex::build(&keys);
 
     // Forward edges (parallel over position chunks), then reverse CSR.
-    let threads = std::thread::available_parallelism()
-        .map(|t| t.get())
-        .unwrap_or(1)
+    // SH33_THREADS overrides the thread count (the VM reports more CPUs
+    // than it can actually use, and nested parallelism in `all` would
+    // multiply memory).
+    let threads = std::env::var("SH33_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&t| t > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map(|t| t.get()).unwrap_or(1)
+        })
         .min(n.max(1));
-    let chunk = n.div_ceil(threads);
-    let parts: Vec<(Vec<u32>, Vec<u32>, Vec<u32>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = keys
-            .chunks(chunk)
-            .map(|part| {
-                let index = &index;
-                scope.spawn(move || {
+    // Many small chunks pulled from a shared counter, so a thread that
+    // finishes a cheap region takes more work instead of idling while
+    // another thread chews through an expensive one.
+    let chunk = n.div_ceil(threads * 16).max(1);
+    let num_chunks = n.div_ceil(chunk);
+    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+    let mut parts: Vec<(usize, Vec<u32>, Vec<u32>, Vec<u32>)> = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..threads {
+            let tx = tx.clone();
+            let index = &index;
+            let all_keys = &keys;
+            let next_chunk = &next_chunk;
+            scope.spawn(move || {
+                let mut move_buf: Vec<Move> = Vec::with_capacity(32);
+                let mut seen: Vec<u32> = Vec::new();
+                loop {
+                    let chunk_idx =
+                        next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if chunk_idx >= num_chunks {
+                        break;
+                    }
+                    let start = chunk_idx * chunk;
+                    let part = &all_keys[start..(start + chunk).min(n)];
                     let mut out_degree = Vec::with_capacity(part.len());
                     let mut edges: Vec<u32> = Vec::new();
                     let mut offsets = Vec::with_capacity(part.len() + 1);
                     offsets.push(0);
-                    let mut move_buf: Vec<Move> = Vec::with_capacity(32);
-                    let mut seen: Vec<u32> = Vec::new();
                     for &k in part {
                         let pos = Position::from_key(k);
                         seen.clear();
@@ -912,11 +1141,11 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
                         for &mv in &move_buf {
                             let next = apply(&pos, mv);
                             let next_key = if canonical {
-                                canonical_key(&next)
+                                canonical_key_from_key(next.key())
                             } else {
                                 next.key()
                             };
-                            if let Some(&j) = index.get(&next_key) {
+                            if let Some(j) = index.get(next_key, all_keys) {
                                 if !seen.contains(&j) {
                                     seen.push(j);
                                 }
@@ -926,17 +1155,19 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
                         edges.extend_from_slice(&seen);
                         offsets.push(edges.len() as u32);
                     }
-                    (out_degree, edges, offsets)
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    tx.send((chunk_idx, out_degree, edges, offsets)).unwrap();
+                }
+            });
+        }
+        drop(tx);
+        rx.into_iter().collect()
     });
+    parts.sort_unstable_by_key(|part| part.0);
     let mut out_degree = vec![0u32; n];
     let mut edges: Vec<u32> = Vec::new();
     let mut edge_offsets = vec![0u32; n + 1];
     let mut base = 0usize;
-    for (part_degree, part_edges, part_offsets) in parts {
+    for (_, part_degree, part_edges, part_offsets) in parts {
         let part_len = part_degree.len();
         out_degree[base..base + part_len].copy_from_slice(&part_degree);
         for i in 0..part_len {
@@ -970,17 +1201,23 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
 
     let mut value = vec![0i8; n];
     let mut dtm = vec![-1i32; n];
-    let mut remaining = out_degree;
-    let mut queue: VecDeque<u32> = VecDeque::new();
+    // Out-degree on a 3x3 board fits easily in u16.
+    let mut remaining: Vec<u16> = out_degree.iter().map(|&d| d as u16).collect();
+    drop(out_degree);
+    // FIFO queue as a Vec with a head cursor: BFS order by DTM layer is
+    // what makes win/loss DTMs exact.
+    let mut queue: Vec<u32> = Vec::new();
     for i in 0..n {
         if remaining[i] == 0 {
             value[i] = -1;
             dtm[i] = 0;
-            queue.push_back(i as u32);
+            queue.push(i as u32);
         }
     }
-    while let Some(j) = queue.pop_front() {
-        let j = j as usize;
+    let mut head = 0usize;
+    while head < queue.len() {
+        let j = queue[head] as usize;
+        head += 1;
         for &pi in &reverse_edges[reverse_offsets[j] as usize..reverse_offsets[j + 1] as usize] {
             let p = pi as usize;
             if value[p] != 0 {
@@ -989,13 +1226,13 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
             if value[j] == -1 {
                 value[p] = 1;
                 dtm[p] = dtm[j] + 1;
-                queue.push_back(pi);
+                queue.push(pi);
             } else {
                 remaining[p] -= 1;
                 if remaining[p] == 0 {
                     value[p] = -1;
                     dtm[p] = dtm[j] + 1;
-                    queue.push_back(pi);
+                    queue.push(pi);
                 }
             }
         }
@@ -1060,18 +1297,16 @@ impl Solution {
         let mut keys = Vec::with_capacity(n);
         let mut value = Vec::with_capacity(n);
         let mut dtm = Vec::with_capacity(n);
-        let mut index: KeyMap = HashMap::default();
-        index.reserve(n * 2);
         for i in 0..n {
             let off = 24 + i * 21;
             let k = u128::from_le_bytes(buf[off..off + 16].try_into().map_err(|_| bad())?);
             keys.push(k);
-            index.insert(k, i as u32);
             value.push(buf[off + 16] as i8);
             dtm.push(i32::from_le_bytes(
                 buf[off + 17..off + 21].try_into().map_err(|_| bad())?,
             ));
         }
+        let index = KeyIndex::build(&keys);
         Ok(Solution { material, keys, index, value, dtm, edges: 0, canonical: true })
     }
 }
@@ -1183,11 +1418,35 @@ pub fn adjudicate_repetition(history: &[(u128, u8, bool)]) -> Repetition {
     Repetition::Draw
 }
 
-/// Canonical key under left-right mirror symmetry. Enumeration under
-/// this canonicalisation is the planned next optimisation for larger
-/// material signatures; outcomes are mirror-invariant (tested).
+/// Mirror the board field (low 54 bits) of a packed key left-right.
+/// Hands and turn live above bit 54 and are mirror-invariant, so the
+/// canonical representative is decided by the board field alone:
+/// canonical iff board_bits <= mirror_board_bits.
+fn mirror_board_bits(board_bits: u128) -> u128 {
+    // Square pairs (0,2), (3,5), (6,8) swap; centre column 1,4,7 stays.
+    let cell = |sq: u32| (board_bits >> (sq * 6)) & 0x3f;
+    let mut mirrored = board_bits & ((0x3fu128 << 6) | (0x3f << 24) | (0x3f << 42));
+    for (a, b) in [(0u32, 2u32), (3, 5), (6, 8)] {
+        mirrored |= cell(a) << (b * 6);
+        mirrored |= cell(b) << (a * 6);
+    }
+    mirrored
+}
+
+fn canonical_key_from_key(key: u128) -> u128 {
+    let board_bits = key & ((1u128 << 54) - 1);
+    let mirrored = mirror_board_bits(board_bits);
+    if mirrored < board_bits {
+        (key & !((1u128 << 54) - 1)) | mirrored
+    } else {
+        key
+    }
+}
+
+/// Canonical key under left-right mirror symmetry. Outcomes are
+/// mirror-invariant (tested exhaustively against the full solve).
 pub fn canonical_key(pos: &Position) -> u128 {
-    pos.key().min(mirror(pos).key())
+    canonical_key_from_key(pos.key())
 }
 
 /// Mirror a position left-right (file f -> 2 - f). Outcome must be equal.

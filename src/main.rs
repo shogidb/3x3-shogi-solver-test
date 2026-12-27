@@ -135,16 +135,24 @@ fn main() {
             }
         }
         Some("all") => {
-            // Solve every four-piece signature sequentially (each solve
-            // parallelises edge generation internally; running solves in
-            // parallel as well would multiply memory). With a log path,
-            // signatures already recorded there are skipped and each new
-            // result is appended and flushed immediately, so an
+            // Solve every signature of a given size (default four
+            // non-king pieces, at most two of a kind) sequentially: each
+            // solve parallelises edge generation internally, and running
+            // solves in parallel as well would multiply memory. With a
+            // log path, signatures already recorded there are skipped and
+            // each new result is appended and flushed immediately, so an
             // interrupted run resumes where it stopped.
+            // Usage: all [size] [log]
             use std::io::Write;
             let start = Instant::now();
-            let materials = all_materials();
-            let log_path = args.get(2);
+            let (size, log_path) = match args.get(2) {
+                Some(arg) => match arg.parse::<u8>() {
+                    Ok(size) => (size, args.get(3)),
+                    Err(_) => (4, Some(arg)),
+                },
+                None => (4, None),
+            };
+            let materials = materials_of_size(size, 2);
             let mut done: std::collections::HashSet<String> = Default::default();
             if let Some(path) = log_path {
                 if let Ok(existing) = std::fs::read_to_string(path) {
@@ -222,7 +230,7 @@ fn main() {
             eprintln!("usage:");
             eprintln!("  shogi33-solver query <position sfen>   # arbitrary position");
             eprintln!("  shogi33-solver solve <material e.g. SSPP> [position sfen]");
-            eprintln!("  shogi33-solver all [log]  # solve all 161 signatures, resuming from log");
+            eprintln!("  shogi33-solver all [size] [log]  # solve all signatures of a size (default 4), resuming from log");
             eprintln!("  shogi33-solver san-san    # 3三将棋 king placements, S+P in hand");
             std::process::exit(2);
         }

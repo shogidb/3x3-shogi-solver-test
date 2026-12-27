@@ -2,11 +2,17 @@ use shogi33_solver::*;
 use std::time::Instant;
 
 fn report(material: [u8; 7]) -> Solution {
+    let (solution, line) = report_line(material);
+    println!("{line}");
+    solution
+}
+
+fn report_line(material: [u8; 7]) -> (Solution, String) {
     let start = Instant::now();
     let solution = solve(material);
     let elapsed = start.elapsed();
     let (win, loss, draw) = solution.counts();
-    println!(
+    let line = format!(
         "material {:<6} positions {:>9} edges {:>10} win {:>9} loss {:>9} draw {:>9} max_dtm {:>3} time {:.3}s",
         material_to_str(material),
         solution.len(),
@@ -17,7 +23,7 @@ fn report(material: [u8; 7]) -> Solution {
         solution.max_dtm(),
         elapsed.as_secs_f64()
     );
-    solution
+    (solution, line)
 }
 
 fn outcome_str(outcome: Option<Outcome>, turn: u8) -> String {
@@ -129,37 +135,60 @@ fn main() {
             }
         }
         Some("all") => {
+            // Solve every four-piece signature sequentially (each solve
+            // parallelises edge generation internally; running solves in
+            // parallel as well would multiply memory). With a log path,
+            // signatures already recorded there are skipped and each new
+            // result is appended and flushed immediately, so an
+            // interrupted run resumes where it stopped.
+            use std::io::Write;
             let start = Instant::now();
             let materials = all_materials();
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(materials.len());
-            let chunk = materials.len().div_ceil(threads);
-            let (total_positions, total_edges) = std::thread::scope(|scope| {
-                let handles: Vec<_> = materials
-                    .chunks(chunk)
-                    .map(|part| {
-                        scope.spawn(move || {
-                            let mut positions = 0usize;
-                            let mut edges = 0usize;
-                            for &material in part {
-                                let solution = report(material);
-                                positions += solution.len();
-                                edges += solution.edges;
+            let log_path = args.get(2);
+            let mut done: std::collections::HashSet<String> = Default::default();
+            if let Some(path) = log_path {
+                if let Ok(existing) = std::fs::read_to_string(path) {
+                    for line in existing.lines() {
+                        let mut fields = line.split_whitespace();
+                        if fields.next() == Some("material") {
+                            if let Some(name) = fields.next() {
+                                done.insert(name.to_string());
                             }
-                            (positions, edges)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap())
-                    .fold((0, 0), |(p, e), (pp, ee)| (p + pp, e + ee))
+                        }
+                    }
+                }
+            }
+            let mut log_file = log_path.map(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .expect("open log file")
             });
+            let mut solved = 0usize;
+            let mut skipped = 0usize;
+            let mut total_positions = 0usize;
+            let mut total_edges = 0usize;
+            for material in &materials {
+                if done.contains(&material_to_str(*material)) {
+                    skipped += 1;
+                    continue;
+                }
+                let (solution, line) = report_line(*material);
+                println!("{line}");
+                if let Some(file) = log_file.as_mut() {
+                    writeln!(file, "{line}").expect("write log");
+                    file.flush().expect("flush log");
+                }
+                solved += 1;
+                total_positions += solution.len();
+                total_edges += solution.edges;
+            }
             println!(
-                "TOTAL materials {} positions {} edges {} time {:.3}s",
-                all_materials().len(),
+                "TOTAL materials {} solved {} skipped {} positions {} edges {} time {:.3}s",
+                materials.len(),
+                solved,
+                skipped,
                 total_positions,
                 total_edges,
                 start.elapsed().as_secs_f64()
@@ -193,7 +222,7 @@ fn main() {
             eprintln!("usage:");
             eprintln!("  shogi33-solver query <position sfen>   # arbitrary position");
             eprintln!("  shogi33-solver solve <material e.g. SSPP> [position sfen]");
-            eprintln!("  shogi33-solver all        # solve all 161 material signatures");
+            eprintln!("  shogi33-solver all [log]  # solve all 161 signatures, resuming from log");
             eprintln!("  shogi33-solver san-san    # 3三将棋 king placements, S+P in hand");
             std::process::exit(2);
         }

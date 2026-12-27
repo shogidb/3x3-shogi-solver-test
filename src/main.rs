@@ -86,6 +86,16 @@ fn main() {
                 }
             }
         }
+        Some("count") => {
+            let material = material_from_str(args.get(2).expect("material")).expect("material");
+            let start = Instant::now();
+            println!(
+                "material {} positions {} time {:.3}s",
+                material_to_str(material),
+                count_positions(material),
+                start.elapsed().as_secs_f64()
+            );
+        }
         Some("build") => {
             let material = material_from_str(args.get(2).expect("material")).expect("material");
             let path = args.get(3).expect("tablebase path");

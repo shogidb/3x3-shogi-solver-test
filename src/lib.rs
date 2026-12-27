@@ -761,12 +761,14 @@ pub fn is_legal_position(pos: &Position) -> bool {
 // Retrograde analysis
 // ---------------------------------------------------------------------------
 
-/// Open-addressing key -> index table (linear probing, load <= 0.7).
+/// Open-addressing key -> index table (linear probing, load <= 0.8).
 /// Much leaner than a general HashMap for millions of u128 keys: one
 /// u32 slot per entry, keys themselves live in `Solution::keys`.
+/// Capacity is not rounded up to a power of two (that wasted up to
+/// 2x slots at some sizes: 25.3M keys got a 67.1M-slot table); the
+/// home slot uses Fibonacci hashing instead of a mask.
 struct KeyIndex {
     slots: Vec<u32>,
-    mask: usize,
 }
 
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -783,13 +785,21 @@ fn hash_key(key: u128) -> u64 {
 }
 
 impl KeyIndex {
+    fn home(&self, key: u128) -> usize {
+        // Fibonacci hashing: high bits of hash * capacity.
+        ((hash_key(key) as u128 * self.slots.len() as u128) >> 64) as usize
+    }
+
     fn build(keys: &[u128]) -> Self {
-        let capacity = (keys.len() * 10 / 7).max(16).next_power_of_two();
-        let mut index = KeyIndex { slots: vec![EMPTY_SLOT; capacity], mask: capacity - 1 };
+        let capacity = (keys.len() * 5 / 4).max(16);
+        let mut index = KeyIndex { slots: vec![EMPTY_SLOT; capacity] };
         for (i, &k) in keys.iter().enumerate() {
-            let mut slot = (hash_key(k) as usize) & index.mask;
+            let mut slot = index.home(k);
             while index.slots[slot] != EMPTY_SLOT {
-                slot = (slot + 1) & index.mask;
+                slot += 1;
+                if slot == capacity {
+                    slot = 0;
+                }
             }
             index.slots[slot] = i as u32;
         }
@@ -797,7 +807,8 @@ impl KeyIndex {
     }
 
     fn get(&self, key: u128, keys: &[u128]) -> Option<u32> {
-        let mut slot = (hash_key(key) as usize) & self.mask;
+        let capacity = self.slots.len();
+        let mut slot = self.home(key);
         loop {
             let idx = self.slots[slot];
             if idx == EMPTY_SLOT {
@@ -806,7 +817,10 @@ impl KeyIndex {
             if keys[idx as usize] == key {
                 return Some(idx);
             }
-            slot = (slot + 1) & self.mask;
+            slot += 1;
+            if slot == capacity {
+                slot = 0;
+            }
         }
     }
 }
@@ -1143,6 +1157,14 @@ pub fn solve(material: [u8; 7]) -> Solution {
     solve_canonical(material, true)
 }
 
+/// Number of canonical positions for a signature, without solving.
+/// Used to size up larger signatures before attempting them.
+pub fn count_positions(material: [u8; 7]) -> usize {
+    let mut keys = enumerate_positions_canonical(material, true);
+    keys.retain(|&k| k == canonical_key_from_key(k));
+    keys.len()
+}
+
 /// Solve with optional symmetry-group canonicalisation. With
 /// canonicalisation, only the smallest key of each symmetry orbit is
 /// stored; successors are mapped to their canonical representative.
@@ -1158,13 +1180,25 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
     if canonical {
         keys.retain(|&k| k == canonical_key_from_key(k));
     }
+    keys.shrink_to_fit();
     if timing {
         eprintln!("[timing] enumerate {} positions: {:.3}s", keys.len(), t0.elapsed().as_secs_f64());
     }
     let n = keys.len();
     let index = KeyIndex::build(&keys);
 
-    // Forward edges (parallel over position chunks), then reverse CSR.
+    // Reverse CSR graph for retrograde analysis. Two construction
+    // modes, chosen by size (SH33_TWOPASS=0/1 forces a mode):
+    //
+    // - Parts mode (default up to 90M positions): forward edges are
+    //   generated once into per-chunk parts and the reverse CSR is
+    //   filled directly from the parts. Peak ~46 B/position.
+    // - Two-pass mode (larger): forward edges are never stored. Pass 1
+    //   counts out/in degrees, pass 2 regenerates every move and fills
+    //   the reverse CSR through atomic cursors. Costs a second
+    //   move-generation + index-lookup pass, peak ~36 B/position, so
+    //   a ~150M-position signature fits in ~5.5 GB.
+    //
     // SH33_THREADS overrides the thread count (the VM reports more CPUs
     // than it can actually use, and nested parallelism in `all` would
     // multiply memory).
@@ -1176,108 +1210,265 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
             std::thread::available_parallelism().map(|t| t.get()).unwrap_or(1)
         })
         .min(n.max(1));
+    let two_pass = match std::env::var("SH33_TWOPASS").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => n > 90_000_000,
+    };
     // Many small chunks pulled from a shared counter, so a thread that
     // finishes a cheap region takes more work instead of idling while
     // another thread chews through an expensive one.
     let chunk = n.div_ceil(threads * 16).max(1);
     let num_chunks = n.div_ceil(chunk);
-    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
-    let mut parts: Vec<(usize, Vec<u32>, Vec<u32>, Vec<u32>)> = std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        for _ in 0..threads {
-            let tx = tx.clone();
-            let index = &index;
-            let all_keys = &keys;
-            let next_chunk = &next_chunk;
-            scope.spawn(move || {
-                let mut move_buf: Vec<Move> = Vec::with_capacity(32);
-                let mut seen: Vec<u32> = Vec::new();
-                loop {
-                    let chunk_idx =
-                        next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if chunk_idx >= num_chunks {
-                        break;
+
+    // Successor indices of one position, deduplicated (several moves
+    // can reach the same canonical successor).
+    fn successors(
+        k: u128,
+        canonical: bool,
+        index: &KeyIndex,
+        all_keys: &[u128],
+        move_buf: &mut Vec<Move>,
+        seen: &mut Vec<u32>,
+    ) {
+        let pos = Position::from_key(k);
+        seen.clear();
+        legal_moves_into(&pos, move_buf);
+        for &mv in move_buf.iter() {
+            let next = apply(&pos, mv);
+            let next_key = if canonical {
+                canonical_key_from_key(next.key())
+            } else {
+                next.key()
+            };
+            if let Some(j) = index.get(next_key, all_keys) {
+                if !seen.contains(&j) {
+                    seen.push(j);
+                }
+            }
+        }
+    }
+
+    // Out-degree on a 3x3 board fits easily in u8 (max legal moves is
+    // well under 255: at most 7 board pieces plus drops on <=7 squares).
+    let mut remaining: Vec<u8> = vec![0; n];
+    let mut reverse_offsets = vec![0u32; n + 1];
+    let total_edges: usize;
+    let mut reverse_edges: Vec<u32>;
+
+    if two_pass {
+        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+        // Pass 1: degrees only. In-degrees accumulate atomically into
+        // reverse_offsets[j + 1] (destinations are near-uniform, so
+        // contention is low).
+        let in_degree: Vec<AtomicU32> = (0..=n).map(|_| AtomicU32::new(0)).collect();
+        let next_chunk = AtomicUsize::new(0);
+        let mut parts: Vec<(usize, Vec<u8>)> = std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for _ in 0..threads {
+                let tx = tx.clone();
+                let index = &index;
+                let all_keys = &keys;
+                let next_chunk = &next_chunk;
+                let in_degree = &in_degree;
+                scope.spawn(move || {
+                    let mut move_buf: Vec<Move> = Vec::with_capacity(32);
+                    let mut seen: Vec<u32> = Vec::new();
+                    loop {
+                        let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                        if chunk_idx >= num_chunks {
+                            break;
+                        }
+                        let start = chunk_idx * chunk;
+                        let part = &all_keys[start..(start + chunk).min(n)];
+                        let mut out_degree = Vec::with_capacity(part.len());
+                        for &k in part {
+                            successors(k, canonical, index, all_keys, &mut move_buf, &mut seen);
+                            out_degree.push(
+                                u8::try_from(seen.len()).expect("out-degree exceeds u8"),
+                            );
+                            for &j in &seen {
+                                in_degree[j as usize + 1].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        tx.send((chunk_idx, out_degree)).unwrap();
                     }
-                    let start = chunk_idx * chunk;
-                    let part = &all_keys[start..(start + chunk).min(n)];
-                    let mut out_degree = Vec::with_capacity(part.len());
-                    let mut edges: Vec<u32> = Vec::new();
-                    let mut offsets = Vec::with_capacity(part.len() + 1);
-                    offsets.push(0);
-                    for &k in part {
-                        let pos = Position::from_key(k);
-                        seen.clear();
-                        legal_moves_into(&pos, &mut move_buf);
-                        for &mv in &move_buf {
-                            let next = apply(&pos, mv);
-                            let next_key = if canonical {
-                                canonical_key_from_key(next.key())
-                            } else {
-                                next.key()
-                            };
-                            if let Some(j) = index.get(next_key, all_keys) {
-                                if !seen.contains(&j) {
-                                    seen.push(j);
+                });
+            }
+            drop(tx);
+            rx.into_iter().collect()
+        });
+        parts.sort_unstable_by_key(|part| part.0);
+        let mut base = 0usize;
+        for (_, part_degree) in parts {
+            remaining[base..base + part_degree.len()].copy_from_slice(&part_degree);
+            base += part_degree.len();
+        }
+        for i in 0..=n {
+            reverse_offsets[i] = in_degree[i].load(Ordering::Relaxed);
+        }
+        drop(in_degree);
+        for i in 0..n {
+            reverse_offsets[i + 1] += reverse_offsets[i];
+        }
+        total_edges = reverse_offsets[n] as usize;
+        if timing {
+            eprintln!("[timing] pass1 degrees, edges {}: {:.3}s", total_edges, t0.elapsed().as_secs_f64());
+        }
+
+        // Pass 2: regenerate and fill reverse CSR. reverse_offsets[j]
+        // doubles as the atomic write cursor for destination j; after
+        // the fill it holds the original reverse_offsets[j + 1], and a
+        // right shift restores the offsets (saves a cursor array).
+        // Reinterpret reverse_offsets as atomic cursors in place
+        // (AtomicU32 has the same layout as u32); copying it would
+        // cost another 4 B/position at peak.
+        let cursors: Vec<AtomicU32> = {
+            let mut offsets = std::mem::ManuallyDrop::new(std::mem::take(&mut reverse_offsets));
+            unsafe {
+                Vec::from_raw_parts(
+                    offsets.as_mut_ptr() as *mut AtomicU32,
+                    offsets.len(),
+                    offsets.capacity(),
+                )
+            }
+        };
+        reverse_edges = vec![0u32; total_edges];
+        // Each reverse_edges slot is written exactly once (atomic
+        // cursors hand out disjoint slots), so unsynchronised writes
+        // through a raw pointer are sound.
+        struct SyncPtr(*mut u32);
+        unsafe impl Sync for SyncPtr {}
+        let out_ptr = SyncPtr(reverse_edges.as_mut_ptr());
+        let next_chunk = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let index = &index;
+                let all_keys = &keys;
+                let next_chunk = &next_chunk;
+                let cursors = &cursors;
+                let out_ptr = &out_ptr;
+                scope.spawn(move || {
+                    let mut move_buf: Vec<Move> = Vec::with_capacity(32);
+                    let mut seen: Vec<u32> = Vec::new();
+                    loop {
+                        let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                        if chunk_idx >= num_chunks {
+                            break;
+                        }
+                        let start = chunk_idx * chunk;
+                        let part = &all_keys[start..(start + chunk).min(n)];
+                        for (offset, &k) in part.iter().enumerate() {
+                            successors(k, canonical, index, all_keys, &mut move_buf, &mut seen);
+                            let i = (start + offset) as u32;
+                            for &j in &seen {
+                                let slot =
+                                    cursors[j as usize].fetch_add(1, Ordering::Relaxed);
+                                unsafe {
+                                    *out_ptr.0.add(slot as usize) = i;
                                 }
                             }
                         }
-                        out_degree.push(seen.len() as u32);
-                        edges.extend_from_slice(&seen);
-                        offsets.push(edges.len() as u32);
                     }
-                    tx.send((chunk_idx, out_degree, edges, offsets)).unwrap();
+                });
+            }
+        });
+        reverse_offsets = {
+            let mut cursors = std::mem::ManuallyDrop::new(cursors);
+            unsafe {
+                Vec::from_raw_parts(
+                    cursors.as_mut_ptr() as *mut u32,
+                    cursors.len(),
+                    cursors.capacity(),
+                )
+            }
+        };
+        for i in (1..=n).rev() {
+            reverse_offsets[i] = reverse_offsets[i - 1];
+        }
+        reverse_offsets[0] = 0;
+        debug_assert_eq!(reverse_offsets[n] as usize, total_edges);
+    } else {
+        let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+        let mut parts: Vec<(usize, Vec<u8>, Vec<u32>)> = std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for _ in 0..threads {
+                let tx = tx.clone();
+                let index = &index;
+                let all_keys = &keys;
+                let next_chunk = &next_chunk;
+                scope.spawn(move || {
+                    let mut move_buf: Vec<Move> = Vec::with_capacity(32);
+                    let mut seen: Vec<u32> = Vec::new();
+                    loop {
+                        let chunk_idx =
+                            next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if chunk_idx >= num_chunks {
+                            break;
+                        }
+                        let start = chunk_idx * chunk;
+                        let part = &all_keys[start..(start + chunk).min(n)];
+                        let mut out_degree = Vec::with_capacity(part.len());
+                        // ~2.6 edges/position on average; reserving 3
+                        // avoids growth-doubling waste.
+                        let mut edges: Vec<u32> = Vec::with_capacity(part.len() * 3);
+                        for &k in part {
+                            successors(k, canonical, index, all_keys, &mut move_buf, &mut seen);
+                            out_degree.push(
+                                u8::try_from(seen.len()).expect("out-degree exceeds u8"),
+                            );
+                            edges.extend_from_slice(&seen);
+                        }
+                        tx.send((chunk_idx, out_degree, edges)).unwrap();
+                    }
+                });
+            }
+            drop(tx);
+            rx.into_iter().collect()
+        });
+        parts.sort_unstable_by_key(|part| part.0);
+        total_edges = parts.iter().map(|part| part.2.len()).sum();
+        if timing {
+            eprintln!("[timing] edges {}: {:.3}s", total_edges, t0.elapsed().as_secs_f64());
+        }
+        for part in &parts {
+            for &j in &part.2 {
+                reverse_offsets[j as usize + 1] += 1;
+            }
+        }
+        for i in 0..n {
+            reverse_offsets[i + 1] += reverse_offsets[i];
+        }
+        reverse_edges = vec![0u32; total_edges];
+        // reverse_offsets[j] doubles as the write cursor for
+        // destination j; afterwards it holds the original
+        // reverse_offsets[j + 1], and a right shift restores it.
+        let mut base = 0usize;
+        for (_, part_degree, part_edges) in parts {
+            remaining[base..base + part_degree.len()].copy_from_slice(&part_degree);
+            let mut edge_iter = part_edges.iter();
+            for (offset, &degree) in part_degree.iter().enumerate() {
+                let i = (base + offset) as u32;
+                for _ in 0..degree {
+                    let j = *edge_iter.next().unwrap() as usize;
+                    reverse_edges[reverse_offsets[j] as usize] = i;
+                    reverse_offsets[j] += 1;
                 }
-            });
+            }
+            base += part_degree.len();
         }
-        drop(tx);
-        rx.into_iter().collect()
-    });
-    parts.sort_unstable_by_key(|part| part.0);
-    let mut out_degree = vec![0u32; n];
-    let mut edges: Vec<u32> = Vec::new();
-    let mut edge_offsets = vec![0u32; n + 1];
-    let mut base = 0usize;
-    for (_, part_degree, part_edges, part_offsets) in parts {
-        let part_len = part_degree.len();
-        out_degree[base..base + part_len].copy_from_slice(&part_degree);
-        for i in 0..part_len {
-            edge_offsets[base + i + 1] = edges.len() as u32 + part_offsets[i + 1];
+        for i in (1..=n).rev() {
+            reverse_offsets[i] = reverse_offsets[i - 1];
         }
-        edges.extend_from_slice(&part_edges);
-        base += part_len;
+        reverse_offsets[0] = 0;
+        debug_assert_eq!(reverse_offsets[n] as usize, total_edges);
     }
-    let total_edges = edges.len();
     if timing {
-        eprintln!("[timing] edges {}: {:.3}s", total_edges, t0.elapsed().as_secs_f64());
+        eprintln!("[timing] reverse CSR built: {:.3}s", t0.elapsed().as_secs_f64());
     }
-
-    let mut reverse_offsets = vec![0u32; n + 1];
-    for &j in &edges {
-        reverse_offsets[j as usize + 1] += 1;
-    }
-    for i in 0..n {
-        reverse_offsets[i + 1] += reverse_offsets[i];
-    }
-    let mut reverse_edges = vec![0u32; total_edges];
-    let mut cursor = reverse_offsets[..n].to_vec();
-    for i in 0..n {
-        for &j in &edges[edge_offsets[i] as usize..edge_offsets[i + 1] as usize] {
-            reverse_edges[cursor[j as usize] as usize] = i as u32;
-            cursor[j as usize] += 1;
-        }
-    }
-    drop(edges);
-    drop(edge_offsets);
 
     let mut value = vec![0i8; n];
     let mut dtm = vec![-1i16; n];
-    // Out-degree on a 3x3 board fits easily in u8 (max legal moves is
-    // well under 255: at most 7 board pieces plus drops on <=7 squares).
-    let mut remaining: Vec<u8> = out_degree
-        .iter()
-        .map(|&d| u8::try_from(d).expect("out-degree exceeds u8"))
-        .collect();
-    drop(out_degree);
     // FIFO ring queue: BFS order by DTM layer is what makes win/loss
     // DTMs exact. A ring sized to the frontier, not to n, keeps peak
     // memory down (a plain Vec queue retains one u32 per position).
@@ -1310,6 +1501,12 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
             }
         }
     }
+    // Free the graph before perpetual classification allocates its
+    // draw-subgraph structures.
+    drop(reverse_edges);
+    drop(reverse_offsets);
+    drop(remaining);
+    drop(queue);
 
     if timing {
         eprintln!("[timing] retrograde done: {:.3}s", t0.elapsed().as_secs_f64());

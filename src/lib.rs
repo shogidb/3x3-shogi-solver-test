@@ -331,7 +331,7 @@ const fn step_offsets(kind: u8, promoted: bool) -> &'static [(i32, i32)] {
 }
 
 /// Sliding directions (df, dr) from sente's perspective.
-fn slide_dirs(kind: u8, _promoted: bool) -> &'static [(i32, i32)] {
+const fn slide_dirs(kind: u8, _promoted: bool) -> &'static [(i32, i32)] {
     const ORTH: &[(i32, i32)] = &[(0, -1), (0, 1), (-1, 0), (1, 0)];
     const DIAG: &[(i32, i32)] = &[(-1, -1), (1, -1), (-1, 1), (1, 1)];
     const FORWARD: &[(i32, i32)] = &[(0, -1)];
@@ -391,6 +391,60 @@ const fn build_step_masks() -> [[[[u16; 9]; 2]; 2]; 8] {
     table
 }
 
+/// Full attack masks including sliders, indexed by the 9-bit
+/// occupancy: [kind][promoted][owner][square][occupancy]. On a 3x3
+/// board this is only 590 KB and turns every attack query (move
+/// generation, check tests in enumeration and legality) into one
+/// table lookup instead of ray walking.
+const ATTACK_MASKS: [[[[[u16; 512]; 9]; 2]; 2]; 8] = build_attack_masks();
+
+const fn build_attack_masks() -> [[[[[u16; 512]; 9]; 2]; 2]; 8] {
+    let mut table = [[[[[0u16; 512]; 9]; 2]; 2]; 8];
+    let mut kind = 0usize;
+    while kind < 8 {
+        let mut promoted = 0usize;
+        while promoted < 2 {
+            let dirs = slide_dirs(kind as u8, promoted == 1);
+            let mut owner = 0usize;
+            while owner < 2 {
+                let sign: i32 = if owner == 0 { 1 } else { -1 };
+                let mut sq = 0usize;
+                while sq < 9 {
+                    let f = (sq % 3) as i32;
+                    let r = (sq / 3) as i32;
+                    let mut occ = 0usize;
+                    while occ < 512 {
+                        let mut mask = STEP_MASKS[kind][promoted][owner][sq];
+                        let mut d = 0usize;
+                        while d < dirs.len() {
+                            let (df, dr) = dirs[d];
+                            let mut nf = f + df;
+                            let mut nr = r + dr * sign;
+                            while nf >= 0 && nf < 3 && nr >= 0 && nr < 3 {
+                                let target = (nr * 3 + nf) as usize;
+                                mask |= 1 << target;
+                                if occ & (1 << target) != 0 {
+                                    break;
+                                }
+                                nf += df;
+                                nr += dr * sign;
+                            }
+                            d += 1;
+                        }
+                        table[kind][promoted][owner][sq][occ] = mask;
+                        occ += 1;
+                    }
+                    sq += 1;
+                }
+                owner += 1;
+            }
+            promoted += 1;
+        }
+        kind += 1;
+    }
+    table
+}
+
 /// Bitboard of squares attacked by the piece on `sq`, given total occupancy.
 pub fn attack_mask(pos: &Position, sq: usize) -> u16 {
     attack_mask_with_occupancy(pos, sq, pos.occupancy(SENTE) | pos.occupancy(GOTE))
@@ -401,28 +455,8 @@ fn attack_mask_with_occupancy(pos: &Position, sq: usize, occupancy: u16) -> u16 
     if c == 0 {
         return 0;
     }
-    let kind = cell_kind(c);
-    let owner = cell_owner(c);
-    let promoted = cell_promoted(c);
-    let mut mask = STEP_MASKS[kind as usize][promoted as usize][owner as usize][sq];
-    let dirs = slide_dirs(kind, promoted);
-    if !dirs.is_empty() {
-        let sign = if owner == SENTE { 1 } else { -1 };
-        let (f, r) = (file_of(sq), rank_of(sq));
-        for &(df, dr) in dirs {
-            let (mut nf, mut nr) = (f + df, r + dr * sign);
-            while on_board(nf, nr) {
-                let target = (nr * 3 + nf) as usize;
-                mask |= 1 << target;
-                if occupancy & (1 << target) != 0 {
-                    break;
-                }
-                nf += df;
-                nr += dr * sign;
-            }
-        }
-    }
-    mask
+    ATTACK_MASKS[cell_kind(c) as usize][cell_promoted(c) as usize][cell_owner(c) as usize][sq]
+        [(occupancy & 0x1ff) as usize]
 }
 
 /// Is `target` attacked by any piece of `by_owner`? Early-exits on the

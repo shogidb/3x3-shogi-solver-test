@@ -840,6 +840,18 @@ impl KeyIndex {
     /// Lookup against SoA storage, comparing the u64 low part first
     /// (almost every probe step rejects there, so the hi/top parts
     /// are rarely touched).
+    /// Prefetch the home slot cache line for a coming lookup.
+    fn prefetch(&self, key: u128) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let slot = self.home(key);
+            std::arch::x86_64::_mm_prefetch(
+                self.slots.as_ptr().add(slot) as *const i8,
+                std::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+    }
+
     fn get_store(&self, key: u128, store: &KeyStore) -> Option<u32> {
         let capacity = self.slots.len();
         let lo = key as u64;
@@ -1549,6 +1561,12 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
         let pos = Position::from_key(k);
         seen.clear();
         legal_moves_into(&pos, move_buf);
+        // Collect deduplicated canonical successor keys first, then
+        // prefetch all index slots before probing: lookups are random
+        // accesses into a multi-hundred-MB table and dominate edge
+        // generation, so overlapping their cache misses matters.
+        let mut succ_keys: [u128; 32] = [0; 32];
+        let mut n_succ = 0usize;
         for &mv in move_buf.iter() {
             let nk = next_key(&pos, k, mv);
             let next_key = if canonical {
@@ -1556,6 +1574,21 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
             } else {
                 nk
             };
+            if !succ_keys[..n_succ].contains(&next_key) {
+                if n_succ < succ_keys.len() {
+                    succ_keys[n_succ] = next_key;
+                    n_succ += 1;
+                } else if let Some(j) = index.get_store(next_key, all_keys) {
+                    if !seen.contains(&j) {
+                        seen.push(j);
+                    }
+                }
+            }
+        }
+        for &next_key in &succ_keys[..n_succ] {
+            index.prefetch(next_key);
+        }
+        for &next_key in &succ_keys[..n_succ] {
             if let Some(j) = index.get_store(next_key, all_keys) {
                 if !seen.contains(&j) {
                     seen.push(j);

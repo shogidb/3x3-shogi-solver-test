@@ -790,10 +790,11 @@ impl KeyIndex {
         ((hash_key(key) as u128 * self.slots.len() as u128) >> 64) as usize
     }
 
-    fn build(keys: &[u128]) -> Self {
-        let capacity = (keys.len() * 5 / 4).max(16);
+    fn build_with(n: usize, key_at: impl Fn(usize) -> u128) -> Self {
+        let capacity = (n * 5 / 4).max(16);
         let mut index = KeyIndex { slots: vec![EMPTY_SLOT; capacity] };
-        for (i, &k) in keys.iter().enumerate() {
+        for i in 0..n {
+            let k = key_at(i);
             let mut slot = index.home(k);
             while index.slots[slot] != EMPTY_SLOT {
                 slot += 1;
@@ -806,7 +807,7 @@ impl KeyIndex {
         index
     }
 
-    fn get(&self, key: u128, keys: &[u128]) -> Option<u32> {
+    fn get(&self, key: u128, key_at: impl Fn(u32) -> u128) -> Option<u32> {
         let capacity = self.slots.len();
         let mut slot = self.home(key);
         loop {
@@ -814,7 +815,7 @@ impl KeyIndex {
             if idx == EMPTY_SLOT {
                 return None;
             }
-            if keys[idx as usize] == key {
+            if key_at(idx) == key {
                 return Some(idx);
             }
             slot += 1;
@@ -822,6 +823,51 @@ impl KeyIndex {
                 slot = 0;
             }
         }
+    }
+}
+
+/// Position keys stored structure-of-arrays style: the 97-bit key as
+/// a u64 low part, a u32 high part, and the top bit in a bitset =
+/// 12.125 B/position instead of 16 for Vec<u128>. Used inside the
+/// solver at peak memory; the finished Solution materialises
+/// Vec<u128> for its public API.
+struct KeyStore {
+    lo: Vec<u64>,
+    hi: Vec<u32>,
+    top: Vec<u64>,
+}
+
+impl KeyStore {
+    fn with_capacity(capacity: usize) -> Self {
+        KeyStore {
+            lo: Vec::with_capacity(capacity),
+            hi: Vec::with_capacity(capacity),
+            top: Vec::with_capacity(capacity.div_ceil(64)),
+        }
+    }
+    fn push(&mut self, key: u128) {
+        let i = self.lo.len();
+        if i % 64 == 0 {
+            self.top.push(0);
+        }
+        if key >> 96 != 0 {
+            let last = self.top.len() - 1;
+            self.top[last] |= 1u64 << (i % 64);
+        }
+        self.lo.push(key as u64);
+        self.hi.push((key >> 64) as u32);
+    }
+    fn get(&self, i: usize) -> u128 {
+        let top = (self.top[i / 64] >> (i % 64)) & 1;
+        self.lo[i] as u128 | ((self.hi[i] as u128) << 64) | ((top as u128) << 96)
+    }
+    fn len(&self) -> usize {
+        self.lo.len()
+    }
+    fn shrink_to_fit(&mut self) {
+        self.lo.shrink_to_fit();
+        self.hi.shrink_to_fit();
+        self.top.shrink_to_fit();
     }
 }
 
@@ -875,7 +921,7 @@ impl Solution {
         } else {
             pos.key()
         };
-        let idx = self.index.get(key, &self.keys)?;
+        let idx = self.index.get(key, |i| self.keys[i as usize])?;
         Some(match self.value[idx as usize] {
             1 => Outcome::Win(self.dtm[idx as usize] as i32),
             -1 => Outcome::Loss(self.dtm[idx as usize] as i32),
@@ -956,9 +1002,27 @@ fn enumerate_positions(material: [u8; 7]) -> Vec<u128> {
 /// before hand distribution: the canonical representative of a position
 /// is decided by its board field alone (hands/turn are mirror-invariant
 /// and sit above the board bits in the key), so this halves the work.
+/// Where enumerated keys go: collected, or merely counted (canonical
+/// keys only) so huge signatures can be sized without storing them.
+enum KeySink<'a> {
+    Collect(&'a mut Vec<u128>),
+    /// Canonical keys only, straight into SoA storage (solver path:
+    /// never materialises a Vec<u128> of all keys).
+    CollectCanonicalSoA(&'a mut KeyStore),
+    CountCanonical(&'a mut usize),
+}
+
 fn enumerate_positions_canonical(material: [u8; 7], canonical: bool) -> Vec<u128> {
     let total: u32 = material.iter().map(|&n| n as u32).sum();
-    let mut keys = Vec::new();
+    // Reserve generously up front: Vec growth-doubling at ~200M keys
+    // transiently holds old+new buffers (~6 GB) and OOMs. The reserve
+    // is virtual until touched, so over-reserving costs little RSS.
+    let reserve = match total {
+        0..=4 => 1 << 22,
+        5 => 1 << 25,
+        _ => 170_000_000,
+    };
+    let mut keys = Vec::with_capacity(reserve);
     let mut board = [0u8; 9];
     let mut board_counts = [0u8; 7];
     enumerate_square(
@@ -970,9 +1034,37 @@ fn enumerate_positions_canonical(material: [u8; 7], canonical: bool) -> Vec<u128
         total,
         material,
         canonical,
-        &mut keys,
+        &mut KeySink::Collect(&mut keys),
     );
     keys
+}
+
+fn enumerate_canonical_store(material: [u8; 7]) -> KeyStore {
+    let total: u32 = material.iter().map(|&n| n as u32).sum();
+    // Virtual reserve only (pages touched as keys are pushed); avoids
+    // growth-doubling transients at ~200M keys. Largest 6-piece
+    // signature RBSNLP has 202.9M canonical positions.
+    let reserve = match total {
+        0..=4 => 1 << 22,
+        5 => 1 << 25,
+        _ => 230_000_000,
+    };
+    let mut store = KeyStore::with_capacity(reserve);
+    let mut board = [0u8; 9];
+    let mut board_counts = [0u8; 7];
+    enumerate_square(
+        0,
+        &mut board,
+        &mut board_counts,
+        [false; 2],
+        0,
+        total,
+        material,
+        true,
+        &mut KeySink::CollectCanonicalSoA(&mut store),
+    );
+    store.shrink_to_fit();
+    store
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -985,7 +1077,7 @@ fn enumerate_square(
     total: u32,
     material: [u8; 7],
     canonical: bool,
-    keys: &mut Vec<u128>,
+    keys: &mut KeySink,
 ) {
     if sq == 9 {
         if !(kings[0] && kings[1]) {
@@ -1121,13 +1213,26 @@ fn distribute_hands(
     kind_idx: usize,
     hands: [[u8; 7]; 2],
     legal_turns: [bool; 2],
-    keys: &mut Vec<u128>,
+    keys: &mut KeySink,
 ) {
     if kind_idx == 7 {
         for turn in [SENTE, GOTE] {
             if legal_turns[turn as usize] {
                 let pos = Position { board: *board, hands, turn };
-                keys.push(pos.key());
+                let key = pos.key();
+                match keys {
+                    KeySink::Collect(vec) => vec.push(key),
+                    KeySink::CollectCanonicalSoA(store) => {
+                        if key == canonical_key_from_key(key) {
+                            store.push(key);
+                        }
+                    }
+                    KeySink::CountCanonical(count) => {
+                        if key == canonical_key_from_key(key) {
+                            **count += 1;
+                        }
+                    }
+                }
             }
         }
         return;
@@ -1160,9 +1265,22 @@ pub fn solve(material: [u8; 7]) -> Solution {
 /// Number of canonical positions for a signature, without solving.
 /// Used to size up larger signatures before attempting them.
 pub fn count_positions(material: [u8; 7]) -> usize {
-    let mut keys = enumerate_positions_canonical(material, true);
-    keys.retain(|&k| k == canonical_key_from_key(k));
-    keys.len()
+    let total: u32 = material.iter().map(|&n| n as u32).sum();
+    let mut count = 0usize;
+    let mut board = [0u8; 9];
+    let mut board_counts = [0u8; 7];
+    enumerate_square(
+        0,
+        &mut board,
+        &mut board_counts,
+        [false; 2],
+        0,
+        total,
+        material,
+        true,
+        &mut KeySink::CountCanonical(&mut count),
+    );
+    count
 }
 
 /// Solve with optional symmetry-group canonicalisation. With
@@ -1176,28 +1294,44 @@ pub fn count_positions(material: [u8; 7]) -> usize {
 pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
     let timing = std::env::var_os("SH33_TIMING").is_some();
     let t0 = std::time::Instant::now();
-    let mut keys = enumerate_positions_canonical(material, canonical);
-    if canonical {
-        keys.retain(|&k| k == canonical_key_from_key(k));
-    }
-    keys.shrink_to_fit();
+    let store = if canonical {
+        enumerate_canonical_store(material)
+    } else {
+        let mut keys = enumerate_positions_canonical(material, false);
+        keys.shrink_to_fit();
+        let mut store = KeyStore::with_capacity(keys.len());
+        for &k in &keys {
+            store.push(k);
+        }
+        store
+    };
     if timing {
-        eprintln!("[timing] enumerate {} positions: {:.3}s", keys.len(), t0.elapsed().as_secs_f64());
+        eprintln!("[timing] enumerate {} positions: {:.3}s", store.len(), t0.elapsed().as_secs_f64());
     }
-    let n = keys.len();
-    let index = KeyIndex::build(&keys);
+    let n = store.len();
+    // Refuse signatures that cannot fit in memory rather than dying
+    // by OOM halfway (the sweep runner records and skips them; they
+    // need a leaner method). Two-pass peak is ~35 B/position, so
+    // 155M positions is ~5.4 GB. SH33_MAX_POSITIONS overrides.
+    let max_positions = std::env::var("SH33_MAX_POSITIONS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(155_000_000);
+    if n > max_positions {
+        panic!("positions {n} exceeds limit {max_positions} (needs leaner method)");
+    }
+    let index = KeyIndex::build_with(n, |i| store.get(i));
 
     // Reverse CSR graph for retrograde analysis. Two construction
     // modes, chosen by size (SH33_TWOPASS=0/1 forces a mode):
     //
-    // - Parts mode (default up to 90M positions): forward edges are
+    // - Parts mode (default up to 110M positions): forward edges are
     //   generated once into per-chunk parts and the reverse CSR is
-    //   filled directly from the parts. Peak ~46 B/position.
+    //   filled directly from the parts. Peak ~39 B/position.
     // - Two-pass mode (larger): forward edges are never stored. Pass 1
     //   counts out/in degrees, pass 2 regenerates every move and fills
     //   the reverse CSR through atomic cursors. Costs a second
-    //   move-generation + index-lookup pass, peak ~36 B/position, so
-    //   a ~150M-position signature fits in ~5.5 GB.
+    //   move-generation + index-lookup pass, peak ~35 B/position.
     //
     // SH33_THREADS overrides the thread count (the VM reports more CPUs
     // than it can actually use, and nested parallelism in `all` would
@@ -1213,7 +1347,7 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
     let two_pass = match std::env::var("SH33_TWOPASS").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
-        _ => n > 90_000_000,
+        _ => n > 110_000_000,
     };
     // Many small chunks pulled from a shared counter, so a thread that
     // finishes a cheap region takes more work instead of idling while
@@ -1227,7 +1361,7 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
         k: u128,
         canonical: bool,
         index: &KeyIndex,
-        all_keys: &[u128],
+        all_keys: &KeyStore,
         move_buf: &mut Vec<Move>,
         seen: &mut Vec<u32>,
     ) {
@@ -1241,7 +1375,7 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
             } else {
                 next.key()
             };
-            if let Some(j) = index.get(next_key, all_keys) {
+            if let Some(j) = index.get(next_key, |i| all_keys.get(i as usize)) {
                 if !seen.contains(&j) {
                     seen.push(j);
                 }
@@ -1268,7 +1402,7 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
             for _ in 0..threads {
                 let tx = tx.clone();
                 let index = &index;
-                let all_keys = &keys;
+                let all_keys = &store;
                 let next_chunk = &next_chunk;
                 let in_degree = &in_degree;
                 scope.spawn(move || {
@@ -1280,9 +1414,10 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
                             break;
                         }
                         let start = chunk_idx * chunk;
-                        let part = &all_keys[start..(start + chunk).min(n)];
-                        let mut out_degree = Vec::with_capacity(part.len());
-                        for &k in part {
+                        let end = (start + chunk).min(n);
+                        let mut out_degree = Vec::with_capacity(end - start);
+                        for i in start..end {
+                            let k = all_keys.get(i);
                             successors(k, canonical, index, all_keys, &mut move_buf, &mut seen);
                             out_degree.push(
                                 u8::try_from(seen.len()).expect("out-degree exceeds u8"),
@@ -1344,7 +1479,7 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 let index = &index;
-                let all_keys = &keys;
+                let all_keys = &store;
                 let next_chunk = &next_chunk;
                 let cursors = &cursors;
                 let out_ptr = &out_ptr;
@@ -1357,8 +1492,9 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
                             break;
                         }
                         let start = chunk_idx * chunk;
-                        let part = &all_keys[start..(start + chunk).min(n)];
-                        for (offset, &k) in part.iter().enumerate() {
+                        let end = (start + chunk).min(n);
+                        for (offset, i) in (start..end).enumerate() {
+                            let k = all_keys.get(i);
                             successors(k, canonical, index, all_keys, &mut move_buf, &mut seen);
                             let i = (start + offset) as u32;
                             for &j in &seen {
@@ -1395,7 +1531,7 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
             for _ in 0..threads {
                 let tx = tx.clone();
                 let index = &index;
-                let all_keys = &keys;
+                let all_keys = &store;
                 let next_chunk = &next_chunk;
                 scope.spawn(move || {
                     let mut move_buf: Vec<Move> = Vec::with_capacity(32);
@@ -1407,12 +1543,13 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
                             break;
                         }
                         let start = chunk_idx * chunk;
-                        let part = &all_keys[start..(start + chunk).min(n)];
-                        let mut out_degree = Vec::with_capacity(part.len());
+                        let end = (start + chunk).min(n);
+                        let mut out_degree = Vec::with_capacity(end - start);
                         // ~2.6 edges/position on average; reserving 3
                         // avoids growth-doubling waste.
-                        let mut edges: Vec<u32> = Vec::with_capacity(part.len() * 3);
-                        for &k in part {
+                        let mut edges: Vec<u32> = Vec::with_capacity((end - start) * 3);
+                        for i in start..end {
+                            let k = all_keys.get(i);
                             successors(k, canonical, index, all_keys, &mut move_buf, &mut seen);
                             out_degree.push(
                                 u8::try_from(seen.len()).expect("out-degree exceeds u8"),
@@ -1511,10 +1648,20 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
     if timing {
         eprintln!("[timing] retrograde done: {:.3}s", t0.elapsed().as_secs_f64());
     }
-    let perpetual = classify_perpetual(&keys, &index, &value, canonical);
+    let perpetual = classify_perpetual(&store, &index, &value, canonical);
     if timing {
         eprintln!("[timing] perpetual classification done: {:.3}s", t0.elapsed().as_secs_f64());
     }
+    // Materialise the public Vec<u128> keys (dropping the index first
+    // so the transient store+keys overlap stays below solve peak),
+    // then rebuild the index over them.
+    drop(index);
+    let mut keys = Vec::with_capacity(n);
+    for i in 0..n {
+        keys.push(store.get(i));
+    }
+    drop(store);
+    let index = KeyIndex::build_with(n, |i| keys[i]);
     Solution { material, keys, index, value, dtm, perpetual, edges: total_edges, canonical }
 }
 
@@ -1646,7 +1793,7 @@ impl Solution {
         if cursor != buf.len() {
             return Err(bad());
         }
-        let index = KeyIndex::build(&keys);
+        let index = KeyIndex::build_with(keys.len(), |i| keys[i]);
         Ok(Solution { material, keys, index, value, dtm, perpetual, edges: 0, canonical: true })
     }
 }
@@ -1776,18 +1923,18 @@ impl ParityGame {
 
 /// Classify graph-draw positions by the continuous-check rule.
 /// Returns one byte per stored key (see `Solution::perpetual`).
-fn classify_perpetual(keys: &[u128], index: &KeyIndex, value: &[i8], canonical: bool) -> Vec<i8> {
+fn classify_perpetual(keys: &KeyStore, index: &KeyIndex, value: &[i8], canonical: bool) -> Vec<i8> {
     let mut result = vec![0i8; keys.len()];
     // Expand draw orbits to full positions: the parity objective is
     // about absolute players (sente/gote), which canonicalisation by
     // colour swap would confuse.
     let mut positions: Vec<Position> = Vec::new();
     let mut pos_index: std::collections::HashMap<u128, u32> = std::collections::HashMap::new();
-    for (i, &k) in keys.iter().enumerate() {
+    for i in 0..keys.len() {
         if value[i] != 0 {
             continue;
         }
-        let p = Position::from_key(k);
+        let p = Position::from_key(keys.get(i));
         let orbit = if canonical {
             vec![p, mirror(&p), rotate_swap(&p), flip_swap(&p)]
         } else {
@@ -1812,7 +1959,7 @@ fn classify_perpetual(keys: &[u128], index: &KeyIndex, value: &[i8], canonical: 
         for mv in legal_moves(p) {
             let next = apply(p, mv);
             let nkey = if canonical { canonical_key(&next) } else { next.key() };
-            if let Some(j) = index.get(nkey, keys) {
+            if let Some(j) = index.get(nkey, |i| keys.get(i as usize)) {
                 if value[j as usize] == 0 {
                     let succ = pos_index[&next.key()];
                     let gives_check = in_check(&next, next.turn);
@@ -1866,12 +2013,12 @@ fn classify_perpetual(keys: &[u128], index: &KeyIndex, value: &[i8], canonical: 
         }
     }
     // Map back to stored keys, from the side-to-move perspective.
-    for (i, &k) in keys.iter().enumerate() {
+    for i in 0..keys.len() {
         if value[i] != 0 {
             continue;
         }
-        let p = Position::from_key(k);
-        let idx = pos_index[&k] as usize;
+        let p = Position::from_key(keys.get(i));
+        let idx = pos_index[&keys.get(i)] as usize;
         let stm_wins = winner_regions[p.turn as usize][idx];
         let opp_wins = winner_regions[(1 - p.turn) as usize][idx];
         debug_assert!(!(stm_wins && opp_wins), "perpetual regions overlap at {}", p.to_sfen());
@@ -2332,6 +2479,22 @@ mod tests {
             let c = Position::from_key(canonical_key(&p));
             assert_eq!(c.material(), p.material(), "{s}");
             assert_eq!(canonical_key(&c), canonical_key(&p), "{s}");
+        }
+    }
+
+    #[test]
+    fn key_store_round_trip() {
+        // 97-bit keys: the top bit lives in a bitset, not the u32 hi.
+        let mut store = KeyStore::with_capacity(4);
+        let keys: Vec<u128> = (0..200u128)
+            .map(|i| (((i % 128) << 90) | (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) << 32) | i) & ((1u128 << 97) - 1))
+            .collect();
+        for &k in &keys {
+            store.push(k);
+        }
+        assert_eq!(store.len(), keys.len());
+        for (i, &k) in keys.iter().enumerate() {
+            assert_eq!(store.get(i), k);
         }
     }
 

@@ -2,7 +2,7 @@
 // 3x3 shogi (SSPP subspace: 2 silvers, 2 pawns, 2 kings) strong-solution UI.
 // Move generation mirrors the Rust solver exactly (nifu, dead pieces,
 // forced promotion, uchifuzume, king safety). Outcomes come from the
-// compact tablebase sspp.tb (canonical mirror-symmetry keys).
+// compact tablebase sspp.tb (symmetry-group canonical keys).
 
 const SENTE = 0, GOTE = 1;
 const KING = 0, ROOK = 1, BISHOP = 2, GOLD = 3, SILVER = 4, KNIGHT = 5, LANCE = 6, PAWN = 7;
@@ -266,9 +266,28 @@ function mirror(pos) {
       board[rank * 3 + (2 - file)] = pos.board[rank * 3 + file];
   return { board, hands: pos.hands, turn: pos.turn };
 }
+const swapOwnerCell = (c) => (c === 0 ? 0 : 1 + ((c - 1) ^ 2));
+function rotateSwap(pos) {
+  const board = new Array(9).fill(0);
+  for (let sq = 0; sq < 9; sq++) board[8 - sq] = swapOwnerCell(pos.board[sq]);
+  return { board, hands: [pos.hands[1], pos.hands[0]], turn: 1 - pos.turn };
+}
+function flipSwap(pos) {
+  const board = new Array(9).fill(0);
+  for (let rank = 0; rank < 3; rank++)
+    for (let file = 0; file < 3; file++)
+      board[(2 - rank) * 3 + file] = swapOwnerCell(pos.board[rank * 3 + file]);
+  return { board, hands: [pos.hands[1], pos.hands[0]], turn: 1 - pos.turn };
+}
+// Canonical key under the symmetry group (identity, mirror,
+// rotate+swap owners, flip+swap owners), matching the Rust solver.
 function canonicalKey(pos) {
-  const a = positionKey(pos), b = positionKey(mirror(pos));
-  return a < b ? a : b;
+  let best = positionKey(pos);
+  for (const transformed of [mirror(pos), rotateSwap(pos), flipSwap(pos)]) {
+    const k = positionKey(transformed);
+    if (k < best) best = k;
+  }
+  return best;
 }
 
 // Tablebase: header 24 bytes, then 12 bytes/position sorted by key.

@@ -119,18 +119,22 @@ cargo test --release
   terminal losses (no legal move, DTM 0) → predecessors are wins →
   positions whose successors are all wins are losses. Residual =
   draw. DTM is in plies.
-- Mirror symmetry (left-right) canonicalisation: only the smaller of
-  each mirror pair of boards is enumerated (hands and turn are
-  mirror-invariant), halving the stored space. Equivalence with the
-  full solve is tested exhaustively on several signatures.
+- Symmetry-group canonicalisation: the game is invariant under
+  left-right mirror, and under 180-degree rotation / top-bottom flip
+  combined with swapping owners, hands and turn (sente and gote
+  exchange roles). Only the smallest key of each four-element orbit is
+  stored, quartering the space — the same normalisation the
+  dobutsu-shogi strong solver uses (rotate to sente-to-move, then
+  mirror-min). Equivalence with the full solve is tested exhaustively
+  on several signatures.
 
 ## Results so far
 
 Release build, shared 1.5-CPU VM (times vary with load):
 
-Full (non-canonical) counts; the solver now canonicalises under
-mirror symmetry, storing about half as many positions
-(`SSPP`: 1,058,690 canonical positions).
+Full (non-canonical) counts; the solver now canonicalises under the
+symmetry group, storing about a quarter as many positions
+(`SSPP`: 529,345 canonical positions).
 
 | material | positions | edges | win (side to move) | loss | draw | max DTM | time |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -141,8 +145,10 @@ mirror symmetry, storing about half as many positions
 four non-king pieces and at most two of a kind (161 signatures) has an
 exact canonical solution recorded in `results/all-4piece.log`
 (per-solve peak memory for the last 83 in
-`results/all-4piece-memory.log`, at most 218 MB). Totals over the 161
-canonical spaces: 244,080,202 positions, 655,172,458 edges,
+`results/all-4piece-memory.log`, at most 218 MB; that log uses
+mirror-only canonicalisation, so its counts are twice the current
+symmetry-group counts). Totals over the 161 mirror-canonical spaces:
+244,080,202 positions, 655,172,458 edges,
 102,523,164 wins / 140,197,264 losses / 1,359,774 draws for the side to
 move. The largest space is `RBSP` (4,161,320 canonical positions); the
 largest DTM is 59 plies (`BBSP`).
@@ -175,8 +181,9 @@ and tablebase save/load round-trips.
 
 - Larger material signatures (5, 6, ... non-king pieces; 266 five-piece
   signatures with at most two of a kind). Position count grows steeply:
-  `RBSSP` already has 28.8M canonical positions. Mirror canonicalisation,
-  board-level enumeration pruning, an open-addressing position index and
+  `RBSSP` already has 14.4M symmetry-group canonical positions.
+  Symmetry-group canonicalisation, board-level enumeration pruning, an
+  open-addressing position index and
   parallel edge generation are in place; parallel enumeration and
   memory-leaner edge storage are the next optimisations if needed.
   `all <size> <log>` resumes from a results log, so long runs checkpoint

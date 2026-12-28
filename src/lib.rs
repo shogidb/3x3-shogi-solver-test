@@ -2547,6 +2547,15 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         // expose it. Used only for signatures that OOM otherwise.
         hash_mode: bool,
         hashes: Vec<u64>,
+        // SSD-backed hash memo (SH33_PERP_MMAP=<path>): open-
+        // addressing table of 16 B slots (hash, value, flag) in a
+        // memory-mapped file, for signatures whose history-state
+        // count exceeds RAM. Same 64-bit hash caveat as above.
+        mmap_ptr: *mut u8,
+        mmap_len: usize,
+        mmap_slots: usize,
+        mmap_count: usize,
+        mmap_path: Option<String>,
     }
     impl Memo {
         fn new() -> Self {
@@ -2559,6 +2568,94 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 flags: Vec::new(),
                 hash_mode: std::env::var_os("SH33_PERP_HASH_MEMO").is_some(),
                 hashes: Vec::new(),
+                mmap_ptr: std::ptr::null_mut(),
+                mmap_len: 0,
+                mmap_slots: 0,
+                mmap_count: 0,
+                mmap_path: std::env::var("SH33_PERP_MMAP").ok(),
+            }
+        }
+        fn mmap_init(&mut self, slots: usize) {
+            let path = self.mmap_path.clone().unwrap();
+            let len = slots * 16;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .expect("mmap memo file");
+            file.set_len(len as u64).expect("mmap memo size");
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn mmap(
+                    addr: *mut u8,
+                    len: usize,
+                    prot: i32,
+                    flags: i32,
+                    fd: i32,
+                    off: i64,
+                ) -> *mut u8;
+            }
+            let ptr = unsafe {
+                mmap(std::ptr::null_mut(), len, 1 | 2, 1, file.as_raw_fd(), 0)
+            };
+            assert!(ptr as isize != -1, "mmap failed");
+            self.mmap_ptr = ptr;
+            self.mmap_len = len;
+            self.mmap_slots = slots;
+            self.mmap_count = 0;
+        }
+        fn mmap_slot(&self, i: usize) -> (u64, i32, i8) {
+            unsafe {
+                let p = self.mmap_ptr.add(i * 16);
+                (
+                    std::ptr::read_unaligned(p as *const u64),
+                    std::ptr::read_unaligned(p.add(8) as *const i32),
+                    *p.add(12) as i8,
+                )
+            }
+        }
+        fn mmap_put(&mut self, h: u64, value: i32, flag: i8) {
+            if self.mmap_slots == 0 {
+                self.mmap_init(1 << 26);
+            }
+            if (self.mmap_count + 1) * 10 > self.mmap_slots * 7 {
+                // Grow: rehash into a doubled file.
+                let old: Vec<(u64, i32, i8)> = (0..self.mmap_slots)
+                    .map(|i| self.mmap_slot(i))
+                    .filter(|s| s.0 != 0)
+                    .collect();
+                extern "C" {
+                    fn munmap(addr: *mut u8, len: usize) -> i32;
+                }
+                unsafe { munmap(self.mmap_ptr, self.mmap_len) };
+                let slots = self.mmap_slots * 2;
+                self.mmap_init(slots);
+                for (oh, ov, of) in old {
+                    self.mmap_put(oh, ov, of);
+                }
+            }
+            let mask = self.mmap_slots - 1;
+            let mut slot = (h as usize) & mask;
+            loop {
+                let (eh, _, _) = self.mmap_slot(slot);
+                if eh == 0 || eh == h {
+                    unsafe {
+                        let p = self.mmap_ptr.add(slot * 16);
+                        std::ptr::write_unaligned(p as *mut u64, h);
+                        std::ptr::write_unaligned(p.add(8) as *mut i32, value);
+                        *p.add(12) = flag as u8;
+                    }
+                    if eh == 0 {
+                        self.mmap_count += 1;
+                        if self.mmap_count % 5_000_000 == 0 {
+                            eprintln!("[perpetual-dtm] {} states (mmap)", self.mmap_count);
+                        }
+                    }
+                    return;
+                }
+                slot = (slot + 1) & mask;
             }
         }
         fn hash(key: &[u32]) -> u64 {
@@ -2574,7 +2671,24 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             &self.arena[off..off + self.lens[id] as usize]
         }
         fn get(&self, key: &[u32]) -> Option<(i32, i8)> {
-            let h = Self::hash(key);
+            let h = Self::hash(key) | 1;
+            if self.mmap_path.is_some() {
+                if self.mmap_slots == 0 {
+                    return None;
+                }
+                let mask = self.mmap_slots - 1;
+                let mut slot = (h as usize) & mask;
+                loop {
+                    let (eh, ev, ef) = self.mmap_slot(slot);
+                    if eh == 0 {
+                        return None;
+                    }
+                    if eh == h {
+                        return Some((ev, ef));
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
             let mask = self.table.len() - 1;
             let mut slot = (h as usize) & mask;
             loop {
@@ -2595,6 +2709,10 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             }
         }
         fn insert(&mut self, key: &[u32], value: i32, flag: i8) {
+            if self.mmap_path.is_some() {
+                self.mmap_put(Self::hash(key) | 1, value, flag);
+                return;
+            }
             if (self.values.len() + 1) * 2 > self.table.len() {
                 let mut new_table = vec![0u32; self.table.len() * 2];
                 let mask = new_table.len() - 1;
@@ -2614,7 +2732,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             }
             let id = self.values.len();
             if self.hash_mode {
-                self.hashes.push(Self::hash(key));
+                self.hashes.push(Self::hash(key) | 1);
             } else {
                 self.offsets.push(self.arena.len() as u32);
                 self.lens.push(key.len() as u16);

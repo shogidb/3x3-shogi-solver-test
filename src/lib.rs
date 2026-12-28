@@ -3075,6 +3075,240 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             }
             result
         }
+        /// Legal transitions of an abstract history state:
+        /// (terminal move value, successor state). Exactly one is
+        /// Some. Illegal continuous-check repetition moves omitted.
+        fn transitions(&self, state: &[u32]) -> Vec<(Option<i32>, Option<Vec<u32>>)> {
+            let pos = self.positions[state[0] as usize];
+            let mover = pos.turn;
+            let mut out = Vec::new();
+            for mv in legal_moves(&pos) {
+                let next = apply(&pos, mv);
+                let gives_check = in_check(&next, next.turn);
+                let (value, dtm, perpetual) = self.classify(&next);
+                if value != 0 {
+                    let winner = if value == 1 { next.turn } else { 1 - next.turn };
+                    out.push((Some(if winner == self.attacker { dtm as i32 + 1 } else { INF }), None));
+                    continue;
+                }
+                if perpetual == 0 {
+                    out.push((Some(INF), None));
+                    continue;
+                }
+                let region_winner = if perpetual == 1 { next.turn } else { 1 - next.turn };
+                if region_winner != self.attacker {
+                    out.push((Some(INF), None));
+                    continue;
+                }
+                let next_idx = self.pos_index[&next.key()];
+                let entries = &state[1..];
+                let found = entries.binary_search_by_key(&next_idx, |e| e & 0x00ff_ffff).ok();
+                let count = found.map(|j| (entries[j] >> 24) & 3).unwrap_or(0);
+                if count >= 3 {
+                    let entry = entries[found.unwrap()];
+                    let a_flag = entry >> 26 & 1 == 1;
+                    let d_flag = entry >> 27 & 1 == 1;
+                    let (mover_all, opp_all) = if mover == self.attacker {
+                        (a_flag && gives_check, d_flag)
+                    } else {
+                        (d_flag && gives_check, a_flag)
+                    };
+                    if mover_all {
+                        continue;
+                    }
+                    out.push((Some(if opp_all && mover == self.attacker { 1 } else { INF }), None));
+                    continue;
+                }
+                let mut new_state: Vec<u32> = Vec::with_capacity(state.len() + 1);
+                new_state.push(next_idx);
+                let clear_bit = if gives_check { 0 } else if mover == self.attacker { 1 << 26 } else { 1 << 27 };
+                let track = self.cyclic[next_idx as usize];
+                let mut inserted = !track;
+                for &entry in entries {
+                    let idx = entry & 0x00ff_ffff;
+                    if idx == next_idx {
+                        let c = ((entry >> 24) & 3) + 1;
+                        new_state.push((entry & !clear_bit & !(3 << 24)) | (c << 24));
+                        inserted = true;
+                    } else {
+                        if track && !inserted && idx > next_idx {
+                            new_state.push(next_idx | (1 << 24) | (1 << 26) | (1 << 27));
+                            inserted = true;
+                        }
+                        new_state.push(entry & !clear_bit);
+                    }
+                }
+                if track && !inserted {
+                    new_state.push(next_idx | (1 << 24) | (1 << 26) | (1 << 27));
+                }
+                out.push((None, Some(new_state)));
+            }
+            out
+        }
+
+        /// Exact DTM by retrograde attractor over the abstract
+        /// history-state graph reachable from `roots` (root index
+        /// in solution.keys, root abstract state). Returns DTM per
+        /// root. This is the graph-game formulation of the same
+        /// illegal-move history game the alpha-beta search solves:
+        /// attacker nodes take min, defender nodes max, terminal
+        /// moves have fixed values, defender escape = INF.
+        fn retrograde(&self, roots: &[(usize, Vec<u32>)]) -> Vec<(usize, i32)> {
+            // Forward-generate reachable abstract states.
+            let mut arena: Vec<u32> = Vec::new();
+            let mut offsets: Vec<u32> = Vec::new();
+            let mut lens: Vec<u16> = Vec::new();
+            let mut table: Vec<u32> = vec![0; 1 << 16];
+            fn key_slice<'a>(arena: &'a [u32], offsets: &[u32], lens: &[u16], id: usize) -> &'a [u32] {
+                let off = offsets[id] as usize;
+                &arena[off..off + lens[id] as usize]
+            }
+            let mut intern = |state: &[u32],
+                              arena: &mut Vec<u32>,
+                              offsets: &mut Vec<u32>,
+                              lens: &mut Vec<u16>,
+                              table: &mut Vec<u32>|
+             -> (u32, bool) {
+                if (offsets.len() + 1) * 5 > table.len() * 4 {
+                    let mut new_table = vec![0u32; table.len() * 2];
+                    let mask = new_table.len() - 1;
+                    for id in 0..offsets.len() {
+                        let k = key_slice(arena, offsets, lens, id);
+                        let mut slot = (Memo::hash(&k) as usize) & mask;
+                        while new_table[slot] != 0 { slot = (slot + 1) & mask; }
+                        new_table[slot] = id as u32 + 1;
+                    }
+                    *table = new_table;
+                }
+                let mask = table.len() - 1;
+                let mut slot = (Memo::hash(state) as usize) & mask;
+                loop {
+                    let entry = table[slot];
+                    if entry == 0 {
+                        let id = offsets.len() as u32;
+                        offsets.push(arena.len() as u32);
+                        lens.push(state.len() as u16);
+                        arena.extend_from_slice(state);
+                        table[slot] = id + 1;
+                        return (id, true);
+                    }
+                    let id = (entry - 1) as usize;
+                    if key_slice(arena, offsets, lens, id) == state {
+                        return (id as u32, false);
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            };
+            let mut root_ids: Vec<(usize, u32)> = Vec::new();
+            let mut queue: Vec<u32> = Vec::new();
+            for (i, state) in roots {
+                let (id, is_new) = intern(state, &mut arena, &mut offsets, &mut lens, &mut table);
+                root_ids.push((*i, id));
+                if is_new { queue.push(id); }
+            }
+            drop(queue);
+            // Edges flat CSR (states processed in id order);
+            // terminal value per state folded into init.
+            let mut succ: Vec<u32> = Vec::new();
+            let mut succ_off: Vec<u32> = vec![0];
+            let mut term: Vec<i32> = Vec::new();
+            let mut head = 0usize;
+            while head < offsets.len() {
+                let id = head;
+                head += 1;
+                let state = key_slice(&arena, &offsets, &lens, id).to_vec();
+                let pos = self.positions[state[0] as usize];
+                let trans = self.transitions(&state);
+                if trans.is_empty() {
+                    term.push(if pos.turn == self.attacker { INF } else { 0 });
+                    succ_off.push(succ.len() as u32);
+                    continue;
+                }
+                let mut t = if pos.turn == self.attacker { INF } else { -INF };
+                for (tv, ns) in trans {
+                    if let Some(v) = tv {
+                        t = if pos.turn == self.attacker { t.min(v) } else { t.max(v) };
+                    } else if let Some(ns) = ns {
+                        let (sid, _) = intern(&ns, &mut arena, &mut offsets, &mut lens, &mut table);
+                        succ.push(sid);
+                    }
+                }
+                term.push(t);
+                succ_off.push(succ.len() as u32);
+                if head % 5_000_000 == 0 {
+                    eprintln!("[retrograde] generated {} states", offsets.len());
+                }
+            }
+            let n = offsets.len();
+            eprintln!("[retrograde] attacker {} abstract states {} arena {} edges {}", self.attacker, n, arena.len(), succ.len());
+            drop(table);
+            // Reverse edges CSR.
+            let mut pred_count = vec![0u32; n];
+            for &t in &succ { pred_count[t as usize] += 1; }
+            let mut pred_off = vec![0u32; n + 1];
+            for i in 0..n { pred_off[i + 1] = pred_off[i] + pred_count[i]; }
+            drop(pred_count);
+            let mut pred = vec![0u32; pred_off[n] as usize];
+            let mut fill = pred_off.clone();
+            for i in 0..n {
+                for &t in &succ[succ_off[i] as usize..succ_off[i + 1] as usize] {
+                    pred[fill[t as usize] as usize] = i as u32;
+                    fill[t as usize] += 1;
+                }
+            }
+            drop(fill);
+            let mut outdeg: Vec<u32> = (0..n).map(|i| succ_off[i + 1] - succ_off[i]).collect();
+            drop(succ);
+            drop(succ_off);
+            // Attractor BFS by distance layers.
+            let mut dist = vec![-1i32; n];
+            let mut worst = vec![-INF; n];
+            let mut layers: Vec<Vec<u32>> = Vec::new();
+            let mut push_layer = |layers: &mut Vec<Vec<u32>>, d: i32, id: u32| {
+                if d < 0 || d >= INF { return; }
+                let d = d as usize;
+                if layers.len() <= d { layers.resize(d + 1, Vec::new()); }
+                layers[d].push(id);
+            };
+            for id in 0..n {
+                let state = key_slice(&arena, &offsets, &lens, id).to_vec();
+                let pos = self.positions[state[0] as usize];
+                if pos.turn == self.attacker {
+                    if term[id] < INF { push_layer(&mut layers, term[id], id as u32); }
+                } else {
+                    worst[id] = term[id];
+                    if outdeg[id] == 0 && term[id] < INF {
+                        push_layer(&mut layers, term[id], id as u32);
+                    }
+                }
+            }
+            let mut d = 0usize;
+            while d < layers.len() {
+                let layer = std::mem::take(&mut layers[d]);
+                for id in layer {
+                    let id = id as usize;
+                    if dist[id] >= 0 { continue; }
+                    dist[id] = d as i32;
+                    for &p in &pred[pred_off[id] as usize..pred_off[id + 1] as usize] {
+                        let p = p as usize;
+                        if dist[p] >= 0 { continue; }
+                        let state = key_slice(&arena, &offsets, &lens, p).to_vec();
+                        let pos = self.positions[state[0] as usize];
+                        if pos.turn == self.attacker {
+                            push_layer(&mut layers, d as i32 + 1, p as u32);
+                        } else {
+                            worst[p] = worst[p].max(d as i32 + 1);
+                            outdeg[p] -= 1;
+                            if outdeg[p] == 0 && worst[p] < INF {
+                                push_layer(&mut layers, worst[p], p as u32);
+                            }
+                        }
+                    }
+                }
+                d += 1;
+            }
+            root_ids.iter().map(|&(i, id)| (i, dist[id as usize])).collect()
+        }
     }
 
     let mut out = vec![-1i16; solution.keys.len()];
@@ -3201,6 +3435,26 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             .ok()
                             .and_then(|v| v.parse().ok()),
                     };
+                    if std::env::var_os("SH33_PERP_RETRO").is_some() {
+                        let mut roots: Vec<(usize, Vec<u32>)> = Vec::new();
+                        for i in 0..solution.keys.len() {
+                            if solution.perpetual[i] == 0 { continue; }
+                            let pos = Position::from_key(solution.keys[i]);
+                            let root_attacker = if solution.perpetual[i] == 1 { pos.turn } else { 1 - pos.turn };
+                            if root_attacker != attacker { continue; }
+                            let root_idx = pos_index[&solution.keys[i]];
+                            let mut state = vec![root_idx];
+                            if search.cyclic[root_idx as usize] {
+                                state.push(root_idx | (1 << 24) | (1 << 26) | (1 << 27));
+                            }
+                            roots.push((i, state));
+                        }
+                        let results = search.retrograde(&roots);
+                        for &(i, v) in &results {
+                            assert!(v >= 0 && v < INF, "retrograde: root {i} unresolved {v}");
+                        }
+                        return results;
+                    }
                     let mut results = Vec::new();
                     let root_chunk: usize = std::env::var("SH33_PERP_ROOT_CHUNK")
                         .ok()

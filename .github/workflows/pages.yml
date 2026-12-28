@@ -22,9 +22,12 @@ jobs:
       # site files over HTTPS instead of checking out.
       - name: Download static site files
         run: |
-          mkdir -p _site
+          mkdir -p _site/tb
           for f in index.html app.js sspp.tb; do
             curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/main/docs/$f" -o "_site/$f"
+          done
+          for f in BGSN GSNL RBGS RBNL RBPP RBSP SSSP; do
+            curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/main/docs/tb/$f.tb" -o "_site/tb/$f.tb"
           done
           ls -lh _site
       - uses: actions/configure-pages@v5

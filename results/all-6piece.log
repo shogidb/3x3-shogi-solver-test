@@ -701,3 +701,14 @@ material RRBGGG positions   5471401 edges   11870226 win   1523051 loss   394276
 material RRBBPP positions  33520751 edges   73355581 win  10771002 loss  22693565 draw      7749 pwin   30752 ploss   17683 max_dtm  48 time 47.846s
 material RRBBLP positions  66562769 edges  145444601 win  21338266 loss  45132923 draw     16359 pwin   48625 ploss   26596 max_dtm  49 time 84.697s
 material RRBBLL positions  33644442 edges   73395831 win  10754145 loss  22852618 draw      8131 pwin   19179 ploss   10369 max_dtm  47 time 41.080s
+material RRBBNL positions  52357375 edges  109770663 win  16027898 loss  36274683 draw      9012 pwin   29378 ploss   16404 max_dtm  50 time 51.435s
+material RRBBNN positions  20948444 edges   42199892 win   6126344 loss  14800763 draw      3632 pwin   11139 ploss    6566 max_dtm  41 time 24.040s
+material RRBBSP positions  74592629 edges  164801022 win  23219693 loss  51301533 draw      8583 pwin   39595 ploss   23225 max_dtm  52 time 96.582s
+material RRBBSL positions  74251901 edges  163574122 win  23013750 loss  51170319 draw      8280 pwin   37311 ploss   22241 max_dtm  52 time 94.823s
+material RRBBSN positions  58226986 edges  122575817 win  17160886 loss  41013021 draw      6517 pwin   29561 ploss   17001 max_dtm  52 time 71.033s
+material RRBBSS positions  41842674 edges   92044437 win  12471662 loss  29336117 draw      2873 pwin   20784 ploss   11238 max_dtm  51 time 51.186s
+material RRBBGP positions  42008277 edges   91458464 win  12659926 loss  29309835 draw      3887 pwin   22519 ploss   12110 max_dtm  54 time 51.312s
+material RRBBGL positions  41807197 edges   90737853 win  12543615 loss  29230540 draw      4543 pwin   18412 ploss   10087 max_dtm  54 time 50.675s
+material RRBBGN positions  32785175 edges   68046927 win   9353335 loss  23400241 draw      4537 pwin   17513 ploss    9549 max_dtm  46 time 39.216s
+material RRBBGS positions  46718028 edges  101878107 win  13523065 loss  33165070 draw      4078 pwin   16984 ploss    8831 max_dtm  52 time 56.795s
+material RRBBGG positions  13611961 edges   29279861 win   3827886 loss   9776374 draw       640 pwin    4749 ploss    2312 max_dtm  45 time 15.949s

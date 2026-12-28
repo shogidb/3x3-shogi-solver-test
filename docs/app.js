@@ -435,7 +435,7 @@ if (typeof document !== "undefined") {
     if (result.outcome === "draw") return "draw (repetition)";
     if (result.outcome === "perpetual-win" || result.outcome === "perpetual-loss") {
       const winner = result.outcome === "perpetual-win" ? pos.turn : 1 - pos.turn;
-      return `${winner === SENTE ? "sente" : "gote"} wins by continuous-check repetition`;
+      return `${winner === SENTE ? "sente" : "gote"} wins (opponent cannot avoid mate or illegal continuous-check repetition)`;
     }
     const winner = result.outcome === "win" ? pos.turn : 1 - pos.turn;
     return `${winner === SENTE ? "sente" : "gote"} wins in ${result.dtm} plies`;

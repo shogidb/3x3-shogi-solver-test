@@ -62,12 +62,22 @@ Standard shogi rules on a 3×3 board:
   (board, hands, turn) is a draw — unresolved positions after
   retrograde propagation are exactly the positions from which neither
   side can force mate, so optimal play cycles.
-  **Continuous-check repetition** (連続王手の千日手) is a loss for the
-  checking side, and is folded into the solution: graph draws are
+  **Continuous-check repetition** (連続王手の千日手) is an illegal
+  move: a move completing a fourfold repetition in which the mover's
+  moves since the first occurrence were all checks cannot be played
+  (a player with no legal move loses). This is folded into the
+  solution: graph draws are
   classified by solving a parity game on the draw subgraph (a player
   who can only avoid mate by checking forever loses; a player who can
   force that on the opponent while playing non-checking moves
-  infinitely often wins). In `SSPP`, of 5,240 canonical graph draws,
+  infinitely often wins). The parity classification gives the same
+  fresh-position outcomes as the illegal-move rule: a prohibited
+  completing move is equivalent to a move losing immediately (removing
+  a losing move never changes the value, and if it is the only move,
+  having no legal move loses anyway), and the eventual-condition
+  parity strategy forces any first fourfold repetition to have the
+  defender checking on every move of the interval while the attacker
+  plays a non-checking move in it (looping argument). In `SSPP`, of 5,240 canonical graph draws,
   787 are perpetual wins and 362 perpetual losses for the side to
   move, leaving 4,091 genuine draws. Mutual continuous check (both players
   checking forever) is assumed not to occur, without proof; any such

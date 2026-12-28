@@ -21,15 +21,22 @@ jobs:
       # actions/checkout's git cannot fetch yet. Download the static
       # site files over HTTPS instead of checking out.
       - name: Download static site files
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p _site/tb
-          for f in index.html app.js sspp.tb; do
+          # Tablebases live in GitHub Releases (tb-4piece / tb-5piece),
+          # not in git, keeping main light. Release asset URLs cannot be
+          # fetched from the Pages origin (no CORS headers on the final
+          # redirect target), so the site bundles them same-origin.
+          mkdir -p _site/tb4 _site/tb5
+          for f in index.html app.js fzstd.js; do
             curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/main/docs/$f" -o "_site/$f"
           done
-          for f in BGSN GSNL RBGS RBNL RBPP RBSP SSSP; do
-            curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/main/docs/tb/$f.tb" -o "_site/tb/$f.tb"
-          done
-          ls -lh _site
+          gh release download tb-4piece --repo "${{ github.repository }}" --dir _site/tb4 --pattern '*.tb.zst'
+          gh release download tb-5piece --repo "${{ github.repository }}" --dir _site/tb5 --pattern '*.tb.zst'
+          ls _site/tb4 | wc -l
+          ls _site/tb5 | wc -l
+          du -sh _site
       - uses: actions/configure-pages@v5
         with:
           enablement: true

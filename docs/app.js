@@ -308,52 +308,109 @@ function signatureOf(pos) {
     for (let kind = 1; kind <= 7; kind++) counts[kind] += pos.hands[owner][kind - 1];
   return SIG_ORDER.map((k) => LETTERS[k].repeat(counts[k])).join("");
 }
-// Signatures shipped with this page (tablebase fetched on demand).
-const AVAILABLE = new Set(["SSPP", "RBGS", "GSNL", "RBPP", "RBNL", "BGSN", "SSSP", "RBSP"]);
-const tables = new Map(); // signature -> Map(canonical key -> code)
+// All 4-piece (196) and 5-piece (402) signatures are available; each
+// tablebase is fetched on demand (zstd, decompressed in the browser via fzstd).
+const SIG4 = "BBGG BBGL BBGN BBGP BBGS BBLL BBLP BBNL BBNN BBNP BBPP BBSL BBSN BBSP BBSS BGGG BGGL BGGN BGGP BGGS BGLL BGLP BGNL BGNN BGNP BGPP BGSL BGSN BGSP BGSS BLLL BLLP BLPP BNLL BNLP BNNL BNNN BNNP BNPP BPPP BSLL BSLP BSNL BSNN BSNP BSPP BSSL BSSN BSSP BSSS GGGG GGGL GGGN GGGP GGGS GGLL GGLP GGNL GGNN GGNP GGPP GGSL GGSN GGSP GGSS GLLL GLLP GLPP GNLL GNLP GNNL GNNN GNNP GNPP GPPP GSLL GSLP GSNL GSNN GSNP GSPP GSSL GSSN GSSP GSSS LLLL LLLP LLPP LPPP NLLL NLLP NLPP NNLL NNLP NNNL NNNN NNNP NNPP NPPP PPPP RBBG RBBL RBBN RBBP RBBS RBGG RBGL RBGN RBGP RBGS RBLL RBLP RBNL RBNN RBNP RBPP RBSL RBSN RBSP RBSS RGGG RGGL RGGN RGGP RGGS RGLL RGLP RGNL RGNN RGNP RGPP RGSL RGSN RGSP RGSS RLLL RLLP RLPP RNLL RNLP RNNL RNNN RNNP RNPP RPPP RRBB RRBG RRBL RRBN RRBP RRBS RRGG RRGL RRGN RRGP RRGS RRLL RRLP RRNL RRNN RRNP RRPP RRSL RRSN RRSP RRSS RSLL RSLP RSNL RSNN RSNP RSPP RSSL RSSN RSSP RSSS SLLL SLLP SLPP SNLL SNLP SNNL SNNN SNNP SNPP SPPP SSLL SSLP SSNL SSNN SSNP SSPP SSSL SSSN SSSP SSSS".split(" ");
+const SIG5 = "BBGGG BBGGL BBGGN BBGGP BBGGS BBGLL BBGLP BBGNL BBGNN BBGNP BBGPP BBGSL BBGSN BBGSP BBGSS BBLLL BBLLP BBLPP BBNLL BBNLP BBNNL BBNNN BBNNP BBNPP BBPPP BBSLL BBSLP BBSNL BBSNN BBSNP BBSPP BBSSL BBSSN BBSSP BBSSS BGGGG BGGGL BGGGN BGGGP BGGGS BGGLL BGGLP BGGNL BGGNN BGGNP BGGPP BGGSL BGGSN BGGSP BGGSS BGLLL BGLLP BGLPP BGNLL BGNLP BGNNL BGNNN BGNNP BGNPP BGPPP BGSLL BGSLP BGSNL BGSNN BGSNP BGSPP BGSSL BGSSN BGSSP BGSSS BLLLL BLLLP BLLPP BLPPP BNLLL BNLLP BNLPP BNNLL BNNLP BNNNL BNNNN BNNNP BNNPP BNPPP BPPPP BSLLL BSLLP BSLPP BSNLL BSNLP BSNNL BSNNN BSNNP BSNPP BSPPP BSSLL BSSLP BSSNL BSSNN BSSNP BSSPP BSSSL BSSSN BSSSP BSSSS GGGGL GGGGN GGGGP GGGGS GGGLL GGGLP GGGNL GGGNN GGGNP GGGPP GGGSL GGGSN GGGSP GGGSS GGLLL GGLLP GGLPP GGNLL GGNLP GGNNL GGNNN GGNNP GGNPP GGPPP GGSLL GGSLP GGSNL GGSNN GGSNP GGSPP GGSSL GGSSN GGSSP GGSSS GLLLL GLLLP GLLPP GLPPP GNLLL GNLLP GNLPP GNNLL GNNLP GNNNL GNNNN GNNNP GNNPP GNPPP GPPPP GSLLL GSLLP GSLPP GSNLL GSNLP GSNNL GSNNN GSNNP GSNPP GSPPP GSSLL GSSLP GSSNL GSSNN GSSNP GSSPP GSSSL GSSSN GSSSP GSSSS LLLLP LLLPP LLPPP LPPPP NLLLL NLLLP NLLPP NLPPP NNLLL NNLLP NNLPP NNNLL NNNLP NNNNL NNNNP NNNPP NNPPP NPPPP PPPPP RBBGG RBBGL RBBGN RBBGP RBBGS RBBLL RBBLP RBBNL RBBNN RBBNP RBBPP RBBSL RBBSN RBBSP RBBSS RBGGG RBGGL RBGGN RBGGP RBGGS RBGLL RBGLP RBGNL RBGNN RBGNP RBGPP RBGSL RBGSN RBGSP RBGSS RBLLL RBLLP RBLPP RBNLL RBNLP RBNNL RBNNN RBNNP RBNPP RBPPP RBSLL RBSLP RBSNL RBSNN RBSNP RBSPP RBSSL RBSSN RBSSP RBSSS RGGGG RGGGL RGGGN RGGGP RGGGS RGGLL RGGLP RGGNL RGGNN RGGNP RGGPP RGGSL RGGSN RGGSP RGGSS RGLLL RGLLP RGLPP RGNLL RGNLP RGNNL RGNNN RGNNP RGNPP RGPPP RGSLL RGSLP RGSNL RGSNN RGSNP RGSPP RGSSL RGSSN RGSSP RGSSS RLLLL RLLLP RLLPP RLPPP RNLLL RNLLP RNLPP RNNLL RNNLP RNNNL RNNNN RNNNP RNNPP RNPPP RPPPP RRBBG RRBBL RRBBN RRBBP RRBBS RRBGG RRBGL RRBGN RRBGP RRBGS RRBLL RRBLP RRBNL RRBNN RRBNP RRBPP RRBSL RRBSN RRBSP RRBSS RRGGG RRGGL RRGGN RRGGP RRGGS RRGLL RRGLP RRGNL RRGNN RRGNP RRGPP RRGSL RRGSN RRGSP RRGSS RRLLL RRLLP RRLPP RRNLL RRNLP RRNNL RRNNN RRNNP RRNPP RRPPP RRSLL RRSLP RRSNL RRSNN RRSNP RRSPP RRSSL RRSSN RRSSP RRSSS RSLLL RSLLP RSLPP RSNLL RSNLP RSNNL RSNNN RSNNP RSNPP RSPPP RSSLL RSSLP RSSNL RSSNN RSSNP RSSPP RSSSL RSSSN RSSSP RSSSS SLLLL SLLLP SLLPP SLPPP SNLLL SNLLP SNLPP SNNLL SNNLP SNNNL SNNNN SNNNP SNNPP SNPPP SPPPP SSLLL SSLLP SSLPP SSNLL SSNLP SSNNL SSNNN SSNNP SSNPP SSPPP SSSLL SSSLP SSSNL SSSNN SSSNP SSSPP SSSSL SSSSN SSSSP".split(" ");
+const AVAILABLE = new Set([...SIG4, ...SIG5]);
+const tableUrl = (sig) => `tb${sig.length}/${sig}.tb.zst`;
+const tables = new Map(); // signature -> {lo, hi, codes, size} sorted keys
 function decodeTable(buf, sig) {
+  // Sorted canonical keys (97-bit) as lo/hi typed arrays + result codes;
+  // a JS Map cannot hold the largest 5-piece tables (>16.7M entries).
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const n = Number(view.getBigUint64(16, true));
   let cursor = 24;
-  const readVarint = () => {
-    let v = 0n;
-    let shift = 0n;
-    for (;;) {
-      const b = buf[cursor++];
-      v |= BigInt(b & 0x7f) << shift;
-      if (!(b & 0x80)) return v;
-      shift += 7n;
-    }
-  };
-  const keys = new Array(n);
+  const lo = new BigUint64Array(n);
+  const hi = new Uint32Array(n);
   let prev = 0n;
   for (let i = 0; i < n; i++) {
-    prev += readVarint();
-    keys[i] = prev;
+    // Delta varint: fast Number path (deltas are small), BigInt fallback.
+    const start = cursor;
+    let delta = 0;
+    let shift = 0;
+    let b;
+    do {
+      b = buf[cursor++];
+      delta += (b & 0x7f) * 2 ** shift;
+      shift += 7;
+    } while (b & 0x80);
+    if (shift <= 49) {
+      prev += BigInt(delta);
+    } else {
+      // Rare huge delta (e.g. first key): redo exactly with BigInt.
+      let v = 0n;
+      let sh = 0n;
+      for (let j = start; j < cursor; j++) {
+        v |= BigInt(buf[j] & 0x7f) << sh;
+        sh += 7n;
+      }
+      prev += v;
+    }
+    lo[i] = prev & 0xffffffffffffffffn;
+    hi[i] = Number(prev >> 64n);
   }
-  const table = new Map();
-  for (let i = 0; i < n; i++) table.set(keys[i], Number(readVarint()));
-  if (sig) tables.set(sig, table);
+  const codes = new Uint16Array(n);
+  for (let i = 0; i < n; i++) {
+    let v = 0;
+    let shift = 0;
+    let b;
+    do {
+      b = buf[cursor++];
+      v += (b & 0x7f) * 2 ** shift;
+      shift += 7;
+    } while (b & 0x80);
+    codes[i] = v;
+  }
+  if (sig) tables.set(sig, { lo, hi, codes, size: n });
   return n;
 }
 const loading = new Map();
-async function ensureTable(sig) {
+async function ensureTable(sig, onProgress) {
   if (tables.has(sig)) return tables.get(sig).size;
   if (!AVAILABLE.has(sig)) return null;
   if (!loading.has(sig)) {
-    loading.set(sig, (async () => {
-      const url = sig === "SSPP" ? "sspp.tb" : `tb/${sig}.tb`;
+    const promise = (async () => {
+      const url = tableUrl(sig);
       const res = await fetch(url);
-      if (!res.ok) throw new Error(`tablebase fetch failed for ${sig}`);
-      return decodeTable(new Uint8Array(await res.arrayBuffer()), sig);
-    })());
+      if (!res.ok) throw new Error(`tablebase fetch failed for ${sig} (HTTP ${res.status})`);
+      const total = Number(res.headers.get("content-length")) || 0;
+      const reader = res.body.getReader();
+      const chunks = [];
+      let received = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.byteLength;
+        if (onProgress) onProgress(received, total);
+      }
+      const compressed = new Uint8Array(received);
+      let offset = 0;
+      for (const chunk of chunks) { compressed.set(chunk, offset); offset += chunk.byteLength; }
+      const decompress = typeof fzstd !== "undefined" ? fzstd.decompress : require("./fzstd.js").decompress;
+      return decodeTable(decompress(compressed), sig);
+    })();
+    loading.set(sig, promise);
+    promise.catch(() => loading.delete(sig)); // allow retry after failure
   }
   return loading.get(sig);
 }
 function lookup(pos) {
   const table = tables.get(signatureOf(pos));
   if (!table) return null;
-  const code = table.get(canonicalKey(pos));
+  const key = canonicalKey(pos);
+  const keyLo = key & 0xffffffffffffffffn;
+  const keyHi = Number(key >> 64n);
+  let a = 0;
+  let b = table.size - 1;
+  let code;
+  while (a <= b) {
+    const m = (a + b) >> 1;
+    if (table.hi[m] < keyHi || (table.hi[m] === keyHi && table.lo[m] < keyLo)) a = m + 1;
+    else if (table.hi[m] > keyHi || (table.hi[m] === keyHi && table.lo[m] > keyLo)) b = m - 1;
+    else { code = table.codes[m]; break; }
+  }
   if (code === undefined) return null;
   if (code === 0) return { outcome: "draw", dtm: null };
   if (code === 1) return { outcome: "perpetual-win", dtm: null };
@@ -363,7 +420,7 @@ function lookup(pos) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { parseSfen, toSfen, legalMoves, apply, moveToUsi, canonicalKey, inCheck, decodeTable, lookup, signatureOf, AVAILABLE };
+  module.exports = { parseSfen, toSfen, legalMoves, apply, moveToUsi, canonicalKey, inCheck, decodeTable, lookup, signatureOf, AVAILABLE, SIG4, SIG5, tableUrl };
 }
 
 // ---- UI ----
@@ -374,7 +431,7 @@ if (typeof document !== "undefined") {
   const $ = (id) => document.getElementById(id);
 
   function outcomeText(pos, result) {
-    if (!result) return AVAILABLE.has(signatureOf(pos)) ? "loading tablebase…" : `signature ${signatureOf(pos) || "(none)"} not shipped in this UI (see sweep results below)`;
+    if (!result) return AVAILABLE.has(signatureOf(pos)) ? "loading tablebase…" : `signature ${signatureOf(pos) || "(none)"} not available in this UI yet (4- and 5-piece signatures are; see sweep results below)`;
     if (result.outcome === "draw") return "draw (repetition)";
     if (result.outcome === "perpetual-win" || result.outcome === "perpetual-loss") {
       const winner = result.outcome === "perpetual-win" ? pos.turn : 1 - pos.turn;
@@ -449,7 +506,12 @@ if (typeof document !== "undefined") {
     if (AVAILABLE.has(sig) && !tables.has(sig)) {
       $("status").textContent = `Loading ${sig} tablebase…`;
       try {
-        const n = await ensureTable(sig);
+        const n = await ensureTable(sig, (received, total) => {
+          if (token === renderToken)
+            $("status").textContent =
+              `Loading ${sig} tablebase… ${(received / 1048576).toFixed(1)}` +
+              (total ? ` / ${(total / 1048576).toFixed(1)}` : "") + " MB";
+        });
         if (token !== renderToken) return;
         $("status").textContent = `loaded ${n.toLocaleString()} canonical ${sig} positions`;
       } catch (e) {
@@ -459,7 +521,7 @@ if (typeof document !== "undefined") {
     } else if (tables.has(sig)) {
       $("status").textContent = `${sig}: ${tables.get(sig).size.toLocaleString()} canonical positions`;
     } else {
-      $("status").textContent = `signature ${sig || "(none)"} not shipped in this UI`;
+      $("status").textContent = `signature ${sig || "(none)"} not available in this UI yet (all 4- and 5-piece signatures are)`;
     }
     renderNow();
   }

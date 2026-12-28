@@ -21,18 +21,29 @@
 <body>
 <h1>3x3 shogi strong solving</h1>
 <p>Exact results by retrograde analysis for every position (board plus
-hands) of the material signatures shipped with this page: outcome,
+hands) of every 4-piece and 5-piece material signature
+(196 + 402 signatures): outcome,
 distance to mate \(d\) in plies, and optimal moves, including
 continuous-check (perpetual check) repetition wins/losses. Click a
 legal move to go to the resulting position. Optimal moves are outlined
-in green. Tablebases are loaded on demand per signature; the shipped
-signatures cover every piece kind (rook, bishop, gold, silver, knight,
-lance, pawn). Full per-signature results for all solved signatures are
-in the repository logs, with tablebase distribution via GitHub
-Releases forthcoming. The board alone has
+in green. Enter any position with 4 or 5 non-king pieces; its tablebase
+(zstd-compressed, a few MB) is loaded on demand per signature.
+Tablebases are also distributed via GitHub Releases
+(<code>tb-4piece</code>, <code>tb-5piece</code>). The board alone has
 \(29^9 \approx 1.45 \times 10^{13}\) configurations.</p>
-<h2>Hardest positions by signature</h2>
-<p>For each shipped signature, the sente-to-move position with the
+<h2>Hardest 5-piece positions (examples)</h2>
+<p>All 402 five-piece signatures are available above; examples of the
+sente-to-move position with the longest forced win:</p>
+<ul>
+<li><a href="#K%2Bp1%2F%2BP2%2F%2BsSk%20b%20s">SSSPP</a> (longest 5-piece DTM signature): <code>K+p1/+P2/+sSk b s</code>, hardest sente-to-move win, 93 plies</li>
+<li><a href="#%2BnbK%2FS%2Bp1%2FS1k%20b%20-">BSSNP</a>: <code>+nbK/S+p1/S1k b -</code>, hardest sente-to-move win, 93 plies</li>
+<li><a href="#K%2Bs%2Bs%2F1l%2BN%2Fkg1%20b%20-">GSSNL</a>: <code>K+s+s/1l+N/kg1 b -</code>, hardest sente-to-move win, 91 plies</li>
+<li><a href="#lKp%2F%2BN2%2Fskg%20b%20-">GSNLP</a>: <code>lKp/+N2/skg b -</code>, hardest sente-to-move win, 71 plies</li>
+<li><a href="#2k%2F%2BBr1%2F%2BP%2BlK%20b%20s">RBSLP</a> (largest 5-piece signature, 25,337,964 positions): <code>2k/+Br1/+P+lK b s</code>, hardest sente-to-move win, 65 plies</li>
+<li><a href="#1rK%2FSL%2Bn%2FkB1%20b%20-">RBSNL</a>: <code>1rK/SL+n/kB1 b -</code>, hardest sente-to-move win, 49 plies</li>
+</ul>
+<h2>Hardest positions by signature (4-piece examples)</h2>
+<p>For selected 4-piece signatures (all 196 are available), the sente-to-move position with the
 longest forced win (maximum distance to mate among sente wins).
 The silver+pawn initial position
 <a href="#2k%2F3%2FK2%20b%20SPsp"><code>2k/3/K2 b SPsp</code></a>
@@ -86,6 +97,7 @@ group. The SSPP (silver+pawn) subspace above has max distance to mate
   };
 </script>
 <script async src="https://cdn.jsdelivr.net/npm/mathjax@4.1.3/tex-chtml.js"></script>
+<script src="fzstd.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

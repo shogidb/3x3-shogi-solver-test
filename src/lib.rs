@@ -1873,20 +1873,77 @@ fn solve_lean(material: [u8; 7], store: KeyStore, threads: usize) -> Solution {
     if timing {
         eprintln!("[timing] lean retrograde done: {:.3}s", t0.elapsed().as_secs_f64());
     }
-    // Rebuild generic store/index for perpetual classification.
-    let mut store = KeyStore::with_capacity(n);
+    // Perpetual classification on the packed representation:
+    // rebuilding the generic store+index here would peak at
+    // packed + store + index + value/dtm > 6 GB at 203M positions.
+    let index = LeanIndex::build(&packed);
+    let perpetual = classify_perpetual_with(
+        n,
+        |i| pack.unpack(packed[i]),
+        |k| index.get(pack.pack(k), &packed),
+        &value,
+        true,
+    );
+    drop(index);
+    // Sort positions by unpacked key (LSD radix over indices) and
+    // permute arrays in place, so the returned keys are sorted and
+    // save_compact can skip its sort+aux allocation.
+    let mut packed = packed;
+    let mut value = value;
+    let mut dtm = dtm;
+    let mut perpetual = perpetual;
+    {
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        let mut aux = vec![0u32; n];
+        for shift in (0..97).step_by(16) {
+            let mut counts = vec![0u32; 1 << 16];
+            for &i in &order {
+                counts[((pack.unpack(packed[i as usize]) >> shift) & 0xffff) as usize] += 1;
+            }
+            let mut starts = vec![0u32; (1 << 16) + 1];
+            for i in 0..(1 << 16) {
+                starts[i + 1] = starts[i] + counts[i];
+            }
+            let mut cursor = starts[..(1 << 16)].to_vec();
+            for &i in &order {
+                let b = ((pack.unpack(packed[i as usize]) >> shift) & 0xffff) as usize;
+                aux[cursor[b] as usize] = i;
+                cursor[b] += 1;
+            }
+            std::mem::swap(&mut order, &mut aux);
+        }
+        drop(aux);
+        // In-place permutation: new[i] = old[order[i]].
+        fn permute<T: Copy>(arr: &mut [T], order: &[u32]) {
+            let mut visited = vec![false; arr.len()];
+            for i in 0..arr.len() {
+                if visited[i] {
+                    continue;
+                }
+                let mut j = i;
+                let tmp = arr[i];
+                loop {
+                    visited[j] = true;
+                    let src = order[j] as usize;
+                    if src == i {
+                        arr[j] = tmp;
+                        break;
+                    }
+                    arr[j] = arr[src];
+                    j = src;
+                }
+            }
+        }
+        permute(&mut packed, &order);
+        permute(&mut value, &order);
+        permute(&mut dtm, &order);
+        permute(&mut perpetual, &order);
+    }
+    let mut keys = Vec::with_capacity(n);
     for &p in &packed {
-        store.push(pack.unpack(p));
+        keys.push(pack.unpack(p));
     }
     drop(packed);
-    let index = KeyIndex::build_with(n, |i| store.get(i));
-    let perpetual = classify_perpetual(&store, &index, &value, true);
-    drop(index);
-    let mut keys = Vec::with_capacity(n);
-    for i in 0..n {
-        keys.push(store.get(i));
-    }
-    drop(store);
     Solution {
         material,
         keys,
@@ -2417,6 +2474,11 @@ impl Solution {
         }
         let n = self.keys.len();
         let mut order: Vec<u32> = (0..n as u32).collect();
+        // Lean solve returns keys already sorted; skip the sort (and
+        // its aux array, ~0.8 GB at 203M keys) in that case.
+        if self.keys.windows(2).all(|w| w[0] <= w[1]) {
+            // order stays identity
+        } else {
         let mut aux = vec![0u32; n];
         if n >= 1_000_000 {
             // Bucket by the top digit first, then sort the two halves
@@ -2469,6 +2531,7 @@ impl Solution {
             msd_sort(&mut order, &mut aux, &self.keys, 81);
         }
         drop(aux);
+        }
         if timing {
             eprintln!("[timing] save sort: {:.3}s", t_save.elapsed().as_secs_f64());
         }
@@ -2735,17 +2798,27 @@ impl ParityGame {
 /// Classify graph-draw positions by the continuous-check rule.
 /// Returns one byte per stored key (see `Solution::perpetual`).
 fn classify_perpetual(keys: &KeyStore, index: &KeyIndex, value: &[i8], canonical: bool) -> Vec<i8> {
-    let mut result = vec![0i8; keys.len()];
+    classify_perpetual_with(keys.len(), |i| keys.get(i), |k| index.get_store(k, keys), value, canonical)
+}
+
+fn classify_perpetual_with(
+    n_keys: usize,
+    key_at: impl Fn(usize) -> u128,
+    lookup: impl Fn(u128) -> Option<u32>,
+    value: &[i8],
+    canonical: bool,
+) -> Vec<i8> {
+    let mut result = vec![0i8; n_keys];
     // Expand draw orbits to full positions: the parity objective is
     // about absolute players (sente/gote), which canonicalisation by
     // colour swap would confuse.
     let mut positions: Vec<Position> = Vec::new();
     let mut pos_index: std::collections::HashMap<u128, u32> = std::collections::HashMap::new();
-    for i in 0..keys.len() {
+    for i in 0..n_keys {
         if value[i] != 0 {
             continue;
         }
-        let p = Position::from_key(keys.get(i));
+        let p = Position::from_key(key_at(i));
         let orbit = if canonical {
             vec![p, mirror(&p), rotate_swap(&p), flip_swap(&p)]
         } else {
@@ -2770,7 +2843,7 @@ fn classify_perpetual(keys: &KeyStore, index: &KeyIndex, value: &[i8], canonical
         for mv in legal_moves(p) {
             let next = apply(p, mv);
             let nkey = if canonical { canonical_key(&next) } else { next.key() };
-            if let Some(j) = index.get_store(nkey, keys) {
+            if let Some(j) = lookup(nkey) {
                 if value[j as usize] == 0 {
                     let succ = pos_index[&next.key()];
                     let gives_check = in_check(&next, next.turn);
@@ -2824,12 +2897,12 @@ fn classify_perpetual(keys: &KeyStore, index: &KeyIndex, value: &[i8], canonical
         }
     }
     // Map back to stored keys, from the side-to-move perspective.
-    for i in 0..keys.len() {
+    for i in 0..n_keys {
         if value[i] != 0 {
             continue;
         }
-        let p = Position::from_key(keys.get(i));
-        let idx = pos_index[&keys.get(i)] as usize;
+        let p = Position::from_key(key_at(i));
+        let idx = pos_index[&key_at(i)] as usize;
         let stm_wins = winner_regions[p.turn as usize][idx];
         let opp_wins = winner_regions[(1 - p.turn) as usize][idx];
         debug_assert!(!(stm_wins && opp_wins), "perpetual regions overlap at {}", p.to_sfen());
@@ -4673,11 +4746,15 @@ mod tests {
             assert_eq!(generic.counts(), lean.counts());
             assert_eq!(generic.perpetual_counts(), lean.perpetual_counts());
             assert_eq!(generic.max_dtm(), lean.max_dtm());
-            let mut g: Vec<u128> = generic.keys.clone();
-            let mut l: Vec<u128> = lean.keys.clone();
-            g.sort_unstable();
-            l.sort_unstable();
-            assert_eq!(g, l);
+            let tuples = |s: &Solution| {
+                let mut v: Vec<(u128, i8, i16, i8)> = (0..s.len())
+                    .map(|i| (s.keys[i], s.value[i], s.dtm[i], s.perpetual[i]))
+                    .collect();
+                v.sort_unstable();
+                v
+            };
+            assert_eq!(tuples(&generic), tuples(&lean));
+            assert!(lean.keys.windows(2).all(|w| w[0] <= w[1]));
         }
     }
 

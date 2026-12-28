@@ -2536,7 +2536,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         arena: Vec<u32>,
         offsets: Vec<u32>,
         lens: Vec<u16>,
-        values: Vec<i32>,
+        values: Vec<i16>,
         flags: Vec<i8>, // 0 exact, 1 lower bound, 2 upper bound
         // Hash-only mode (SH33_PERP_HASH_MEMO): store only the
         // 64-bit state hash instead of the key in the arena.
@@ -2727,7 +2727,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                     self.key_of(id) == key
                 };
                 if hit {
-                    return Some((self.values[id], self.flags[id]));
+                    return Some((self.values[id] as i32, self.flags[id]));
                 }
                 slot = (slot + 1) & mask;
             }
@@ -2762,7 +2762,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 self.lens.push(key.len() as u16);
                 self.arena.extend_from_slice(key);
             }
-            self.values.push(value);
+            self.values.push(value.clamp(-30000, 30000) as i16);
             self.flags.push(flag);
             let mask = self.table.len() - 1;
             let mut slot = (Self::hash(key) as usize) & mask;

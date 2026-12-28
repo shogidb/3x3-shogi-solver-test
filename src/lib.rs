@@ -2546,7 +2546,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         // resulting DTM parity/bounds checks would almost surely
         // expose it. Used only for signatures that OOM otherwise.
         hash_mode: bool,
-        hashes: Vec<u64>,
+        hashes: Vec<u128>,
         // SSD-backed hash memo (SH33_PERP_MMAP=<path>): open-
         // addressing table of 16 B slots (hash, value, flag) in a
         // memory-mapped file, for signatures whose history-state
@@ -2677,6 +2677,19 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             }
             h
         }
+        fn hash128(key: &[u32]) -> u128 {
+            // Two independent 64-bit mixes; collision probability
+            // negligible even at 1e9 states.
+            let mut a = 0xcbf2_9ce4_8422_2325u64 ^ (key.len() as u64);
+            let mut b = 0x9e37_79b9_7f4a_7c15u64 ^ ((key.len() as u64) << 32);
+            for &x in key {
+                a = (a ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3);
+                a ^= a >> 29;
+                b = (b ^ (x as u64).rotate_left(23)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+                b ^= b >> 32;
+            }
+            ((a as u128) << 64) | (b | 1) as u128
+        }
         fn key_of(&self, id: usize) -> &[u32] {
             let off = self.offsets[id] as usize;
             &self.arena[off..off + self.lens[id] as usize]
@@ -2709,7 +2722,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 }
                 let id = (entry - 1) as usize;
                 let hit = if self.hash_mode {
-                    self.hashes[id] == h
+                    self.hashes[id] == Self::hash128(key)
                 } else {
                     self.key_of(id) == key
                 };
@@ -2724,12 +2737,12 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 self.mmap_put(Self::hash(key) | 1, value, flag);
                 return;
             }
-            if (self.values.len() + 1) * 2 > self.table.len() {
+            if (self.values.len() + 1) * 5 > self.table.len() * 4 {
                 let mut new_table = vec![0u32; self.table.len() * 2];
                 let mask = new_table.len() - 1;
                 for id in 0..self.values.len() {
                     let h = if self.hash_mode {
-                        self.hashes[id]
+                        self.hashes[id] as u64
                     } else {
                         Self::hash(self.key_of(id))
                     };
@@ -2743,7 +2756,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             }
             let id = self.values.len();
             if self.hash_mode {
-                self.hashes.push(Self::hash(key) | 1);
+                self.hashes.push(Self::hash128(key));
             } else {
                 self.offsets.push(self.arena.len() as u32);
                 self.lens.push(key.len() as u16);
@@ -2769,6 +2782,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         positions: &'a [Position],
         pos_index: &'a std::collections::HashMap<u128, u32>,
         attacker: u8,
+        cyclic: Vec<bool>,
         memo: Memo,
         memo_cap: Option<usize>,
     }
@@ -2872,6 +2886,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             } else {
                 moves.sort_by_key(|m| -m.0);
             }
+            let mut first_move = true;
             for (_, next, gives_check, value, dtm, perpetual) in moves {
                 let move_value = if value != 0 {
                     let winner = if value == 1 { next.turn } else { 1 - next.turn };
@@ -2929,7 +2944,8 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             } else {
                                 1 << 27
                             };
-                            let mut inserted = false;
+                            let track = self.cyclic[next_idx as usize];
+                            let mut inserted = !track;
                             for &entry in entries {
                                 let idx = entry & 0x00ff_ffff;
                                 if idx == next_idx {
@@ -2939,7 +2955,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                                     );
                                     inserted = true;
                                 } else {
-                                    if !inserted && idx > next_idx {
+                                    if track && !inserted && idx > next_idx {
                                         new_state
                                             .push(next_idx | (1 << 24) | (1 << 26) | (1 << 27));
                                         inserted = true;
@@ -2947,14 +2963,52 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                                     new_state.push(entry & !clear_bit);
                                 }
                             }
-                            if !inserted {
+                            if track && !inserted {
                                 new_state.push(next_idx | (1 << 24) | (1 << 26) | (1 << 27));
                             }
-                            let v = self.solve(
-                                &new_state,
-                                alpha.saturating_sub(1),
-                                beta.saturating_sub(1),
-                            );
+                            // Principal-variation search: null-window
+                            // probe for non-first moves.
+                            let v = if first_move {
+                                self.solve(
+                                    &new_state,
+                                    alpha.saturating_sub(1),
+                                    beta.saturating_sub(1),
+                                )
+                            } else if mover == self.attacker {
+                                let probe = self.solve(
+                                    &new_state,
+                                    beta.saturating_sub(2),
+                                    beta.saturating_sub(1),
+                                );
+                                if probe < beta.saturating_sub(1)
+                                    && probe > alpha.saturating_sub(1)
+                                {
+                                    self.solve(
+                                        &new_state,
+                                        alpha.saturating_sub(1),
+                                        beta.saturating_sub(1),
+                                    )
+                                } else {
+                                    probe
+                                }
+                            } else {
+                                let probe = self.solve(
+                                    &new_state,
+                                    alpha.saturating_sub(2),
+                                    alpha.saturating_sub(1),
+                                );
+                                if probe > alpha.saturating_sub(1)
+                                    && probe < beta.saturating_sub(1)
+                                {
+                                    self.solve(
+                                        &new_state,
+                                        alpha.saturating_sub(1),
+                                        beta.saturating_sub(1),
+                                    )
+                                } else {
+                                    probe
+                                }
+                            };
                             if v >= INF {
                                 INF
                             } else {
@@ -2964,6 +3018,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                     }
                 };
                 any_legal = true;
+                first_move = false;
                 if mover == self.attacker {
                     best = best.min(move_value);
                     beta = beta.min(best);
@@ -3021,12 +3076,118 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             std::thread::Builder::new()
                 .stack_size(1 << 29)
                 .spawn_scoped(scope, || {
+                    // Cyclic positions (nontrivial SCC or self-loop
+                    // in the attacker's residual graph): only these
+                    // can occur twice, so only they need history
+                    // entries. Transient positions are never
+                    // revisited, and omitting them collapses the
+                    // abstract state space.
+                    let cyclic = {
+                        let n = positions.len();
+                        let mut edges: Vec<Vec<u32>> = vec![Vec::new(); n];
+                        for (i, pos) in positions.iter().enumerate() {
+                            for mv in legal_moves(pos) {
+                                let next = apply(pos, mv);
+                                let key = if solution.canonical {
+                                    canonical_key(&next)
+                                } else {
+                                    next.key()
+                                };
+                                let Some(idx) =
+                                    index.get(key, |j| solution.keys[j as usize])
+                                else {
+                                    continue;
+                                };
+                                let idx = idx as usize;
+                                if solution.value[idx] != 0
+                                    || solution.perpetual[idx] == 0
+                                {
+                                    continue;
+                                }
+                                let winner = if solution.perpetual[idx] == 1 {
+                                    next.turn
+                                } else {
+                                    1 - next.turn
+                                };
+                                if winner != attacker {
+                                    continue;
+                                }
+                                if let Some(&j) = pos_index.get(&next.key()) {
+                                    edges[i].push(j);
+                                }
+                            }
+                        }
+                        // Iterative Tarjan SCC.
+                        let mut index_of = vec![u32::MAX; n];
+                        let mut low = vec![0u32; n];
+                        let mut on_stack = vec![false; n];
+                        let mut stack: Vec<u32> = Vec::new();
+                        let mut cyclic = vec![false; n];
+                        let mut counter = 0u32;
+                        for start in 0..n as u32 {
+                            if index_of[start as usize] != u32::MAX {
+                                continue;
+                            }
+                            let mut work: Vec<(u32, usize)> = vec![(start, 0)];
+                            while let Some(&(v, ei)) = work.last() {
+                                if ei == 0 {
+                                    index_of[v as usize] = counter;
+                                    low[v as usize] = counter;
+                                    counter += 1;
+                                    stack.push(v);
+                                    on_stack[v as usize] = true;
+                                }
+                                if ei < edges[v as usize].len() {
+                                    let w = edges[v as usize][ei];
+                                    work.last_mut().unwrap().1 += 1;
+                                    if w == v {
+                                        cyclic[v as usize] = true;
+                                    }
+                                    if index_of[w as usize] == u32::MAX {
+                                        work.push((w, 0));
+                                    } else if on_stack[w as usize] {
+                                        low[v as usize] =
+                                            low[v as usize].min(index_of[w as usize]);
+                                    }
+                                } else {
+                                    work.pop();
+                                    if let Some(&(parent, _)) = work.last() {
+                                        low[parent as usize] = low[parent as usize]
+                                            .min(low[v as usize]);
+                                    }
+                                    if low[v as usize] == index_of[v as usize] {
+                                        let mut comp = Vec::new();
+                                        loop {
+                                            let w = stack.pop().unwrap();
+                                            on_stack[w as usize] = false;
+                                            comp.push(w);
+                                            if w == v {
+                                                break;
+                                            }
+                                        }
+                                        if comp.len() > 1 {
+                                            for w in comp {
+                                                cyclic[w as usize] = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        eprintln!(
+                            "[perpetual-dtm] attacker {attacker} cyclic {}/{}",
+                            cyclic.iter().filter(|&&c| c).count(),
+                            n
+                        );
+                        cyclic
+                    };
                     let mut search = Search {
                         solution,
                         index: &index,
                         positions: &positions,
                         pos_index: &pos_index,
                         attacker,
+                        cyclic,
                         memo: Memo::new(),
                         memo_cap: std::env::var("SH33_PERP_MEMO_CAP")
                             .ok()
@@ -3050,10 +3211,10 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             search.memo = Memo::new();
                         }
                         let root_idx = pos_index[&solution.keys[i]];
-                        let state = vec![
-                            root_idx,
-                            root_idx | (1 << 24) | (1 << 26) | (1 << 27),
-                        ];
+                        let mut state = vec![root_idx];
+                        if search.cyclic[root_idx as usize] {
+                            state.push(root_idx | (1 << 24) | (1 << 26) | (1 << 27));
+                        }
                         let v = search.solve(&state, -INF, INF);
                         assert!(
                             v < INF,

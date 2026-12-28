@@ -4,3 +4,9 @@ material BBGSNL status 9
 material RSSNLP status 9 
 material RGSSNP status 9 
 material RGGNLP status 9 
+material RBSLPP status 9 
+material RBSLLP status 9 
+material RBSNLP status 6 thread 'main' panicked at src/lib.rs:1583:9:
+positions 202907940 exceeds limit 155000000 (needs leaner method)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+material RBSSNL status 9 

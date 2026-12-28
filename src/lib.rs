@@ -1213,7 +1213,11 @@ fn enumerate_canonical_store(material: [u8; 7], threads: usize) -> KeyStore {
         5 => 1 << 25,
         _ => 230_000_000,
     };
-    if threads <= 1 {
+    // Parallel enumeration merges per-thread stores into a second
+    // store, doubling enumeration peak (~4.9 GB at 203M keys, plus
+    // shrink_to_fit copy) — that, not the solve, OOM-killed RBSNLP.
+    // Enumerate single-threaded when the reserve is large.
+    if threads <= 1 || reserve >= 100_000_000 {
         let mut store = KeyStore::with_capacity(reserve);
         let mut board = [0u8; 9];
         let mut board_counts = [0u8; 7];
@@ -1228,7 +1232,8 @@ fn enumerate_canonical_store(material: [u8; 7], threads: usize) -> KeyStore {
             true,
             &mut KeySink::CollectCanonicalSoA(&mut store),
         );
-        store.shrink_to_fit();
+        // No shrink_to_fit: reallocating to exact size copies the
+        // whole store and doubles peak at ~200M keys.
         return store;
     }
     // Parallel enumeration: collect the partial boards after the

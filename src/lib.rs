@@ -2664,10 +2664,59 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             let mover = pos.turn;
             let mut best = if mover == self.attacker { INF } else { -INF };
             let mut any_legal = false;
+            // Move ordering for alpha-beta: terminal values are
+            // exact estimates; staying moves are estimated by the
+            // defender's best immediate exit payoff at the successor
+            // (or a mid value when the attacker moves next).
+            let mut moves: Vec<(i32, Position, bool, i8, i16, i8)> = Vec::new();
             for mv in legal_moves(&pos) {
                 let next = apply(&pos, mv);
                 let gives_check = in_check(&next, next.turn);
                 let (value, dtm, perpetual) = self.classify(&next);
+                let estimate = if value != 0 {
+                    let winner = if value == 1 { next.turn } else { 1 - next.turn };
+                    if winner == self.attacker {
+                        dtm as i32 + 1
+                    } else {
+                        INF
+                    }
+                } else if perpetual == 0 {
+                    INF
+                } else {
+                    let region_winner = if perpetual == 1 {
+                        next.turn
+                    } else {
+                        1 - next.turn
+                    };
+                    if region_winner != self.attacker {
+                        INF
+                    } else if next.turn != self.attacker {
+                        // Defender to move: best exit payoff there.
+                        let mut exit = 0;
+                        for mv2 in legal_moves(&next) {
+                            let next2 = apply(&next, mv2);
+                            let (v2, d2, _) = self.classify(&next2);
+                            if v2 != 0 {
+                                let winner2 =
+                                    if v2 == 1 { next2.turn } else { 1 - next2.turn };
+                                if winner2 == self.attacker {
+                                    exit = exit.max(d2 as i32 + 2);
+                                }
+                            }
+                        }
+                        exit
+                    } else {
+                        30
+                    }
+                };
+                moves.push((estimate, next, gives_check, value, dtm, perpetual));
+            }
+            if mover == self.attacker {
+                moves.sort_by_key(|m| m.0);
+            } else {
+                moves.sort_by_key(|m| -m.0);
+            }
+            for (_, next, gives_check, value, dtm, perpetual) in moves {
                 let move_value = if value != 0 {
                     let winner = if value == 1 { next.turn } else { 1 - next.turn };
                     if winner == self.attacker {

@@ -1,8 +1,8 @@
 "use strict";
-// 3x3 shogi (SSPP subspace: 2 silvers, 2 pawns, 2 kings) strong-solution UI.
-// Move generation mirrors the Rust solver exactly (nifu, dead pieces,
-// forced promotion, uchifuzume, king safety). Outcomes come from the
-// compact tablebase sspp.tb (symmetry-group canonical keys).
+// 3x3 shogi strong-solution UI. Move generation mirrors the Rust
+// solver exactly (nifu, dead pieces, forced promotion, uchifuzume,
+// king safety). Outcomes come from compact tablebases (symmetry-group
+// canonical keys), loaded on demand per material signature.
 
 const SENTE = 0, GOTE = 1;
 const KING = 0, ROOK = 1, BISHOP = 2, GOLD = 3, SILVER = 4, KNIGHT = 5, LANCE = 6, PAWN = 7;
@@ -297,8 +297,21 @@ function canonicalKey(pos) {
 // canonical keys, then one varint outcome code per position:
 // 0 draw, 1 perpetual win, 2 perpetual loss, >=3 DTM = code - 3
 // (odd = win, even = loss). Matches the Rust solver.
-let table = null;
-function decodeTable(buf) {
+// Material signature of a position: multiset of non-king base pieces
+// on the board plus in hands, in RBGSNLP order (captures/promotions
+// preserve it, so each signature is a closed subspace).
+const SIG_ORDER = [ROOK, BISHOP, GOLD, SILVER, KNIGHT, LANCE, PAWN];
+function signatureOf(pos) {
+  const counts = new Array(8).fill(0);
+  for (const c of pos.board) if (c && cellKind(c) !== KING) counts[cellKind(c)]++;
+  for (const owner of [SENTE, GOTE])
+    for (let kind = 1; kind <= 7; kind++) counts[kind] += pos.hands[owner][kind - 1];
+  return SIG_ORDER.map((k) => LETTERS[k].repeat(counts[k])).join("");
+}
+// Signatures shipped with this page (tablebase fetched on demand).
+const AVAILABLE = new Set(["SSPP", "RBGS", "GSNL", "RBPP", "RBNL", "BGSN", "SSSP", "RBSP"]);
+const tables = new Map(); // signature -> Map(canonical key -> code)
+function decodeTable(buf, sig) {
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const n = Number(view.getBigUint64(16, true));
   let cursor = 24;
@@ -318,16 +331,27 @@ function decodeTable(buf) {
     prev += readVarint();
     keys[i] = prev;
   }
-  table = new Map();
+  const table = new Map();
   for (let i = 0; i < n; i++) table.set(keys[i], Number(readVarint()));
+  if (sig) tables.set(sig, table);
   return n;
 }
-async function loadTable() {
-  const res = await fetch("sspp.tb");
-  if (!res.ok) throw new Error("tablebase fetch failed");
-  return decodeTable(new Uint8Array(await res.arrayBuffer()));
+const loading = new Map();
+async function ensureTable(sig) {
+  if (tables.has(sig)) return tables.get(sig).size;
+  if (!AVAILABLE.has(sig)) return null;
+  if (!loading.has(sig)) {
+    loading.set(sig, (async () => {
+      const url = sig === "SSPP" ? "sspp.tb" : `tb/${sig}.tb`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`tablebase fetch failed for ${sig}`);
+      return decodeTable(new Uint8Array(await res.arrayBuffer()), sig);
+    })());
+  }
+  return loading.get(sig);
 }
 function lookup(pos) {
+  const table = tables.get(signatureOf(pos));
   if (!table) return null;
   const code = table.get(canonicalKey(pos));
   if (code === undefined) return null;
@@ -339,7 +363,7 @@ function lookup(pos) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { parseSfen, toSfen, legalMoves, apply, moveToUsi, canonicalKey, inCheck, decodeTable, lookup };
+  module.exports = { parseSfen, toSfen, legalMoves, apply, moveToUsi, canonicalKey, inCheck, decodeTable, lookup, signatureOf, AVAILABLE };
 }
 
 // ---- UI ----
@@ -350,7 +374,7 @@ if (typeof document !== "undefined") {
   const $ = (id) => document.getElementById(id);
 
   function outcomeText(pos, result) {
-    if (!result) return "outside the SSPP subspace (not 2 pawns + 2 silvers + 2 kings)";
+    if (!result) return AVAILABLE.has(signatureOf(pos)) ? "loading tablebase…" : `signature ${signatureOf(pos) || "(none)"} not shipped in this UI (see sweep results below)`;
     if (result.outcome === "draw") return "draw (repetition)";
     if (result.outcome === "perpetual-win" || result.outcome === "perpetual-loss") {
       const winner = result.outcome === "perpetual-win" ? pos.turn : 1 - pos.turn;
@@ -360,7 +384,7 @@ if (typeof document !== "undefined") {
     return `${winner === SENTE ? "sente" : "gote"} wins in ${result.dtm} plies`;
   }
 
-  function render() {
+  function renderNow() {
     $("sfen").value = toSfen(current);
     location.hash = encodeURIComponent(toSfen(current));
     const board = $("board");
@@ -418,14 +442,29 @@ if (typeof document !== "undefined") {
     $("back").disabled = history.length === 0;
   }
 
-  window.addEventListener("DOMContentLoaded", async () => {
-    $("status").textContent = "Loading tablebase…";
-    try {
-      const n = await loadTable();
-      $("status").textContent = `loaded ${n.toLocaleString()} canonical SSPP positions`;
-    } catch (e) {
-      $("status").textContent = "tablebase load failed: " + e.message;
+  let renderToken = 0;
+  async function render() {
+    const token = ++renderToken;
+    const sig = signatureOf(current);
+    if (AVAILABLE.has(sig) && !tables.has(sig)) {
+      $("status").textContent = `Loading ${sig} tablebase…`;
+      try {
+        const n = await ensureTable(sig);
+        if (token !== renderToken) return;
+        $("status").textContent = `loaded ${n.toLocaleString()} canonical ${sig} positions`;
+      } catch (e) {
+        if (token !== renderToken) return;
+        $("status").textContent = "tablebase load failed: " + e.message;
+      }
+    } else if (tables.has(sig)) {
+      $("status").textContent = `${sig}: ${tables.get(sig).size.toLocaleString()} canonical positions`;
+    } else {
+      $("status").textContent = `signature ${sig || "(none)"} not shipped in this UI`;
     }
+    renderNow();
+  }
+
+  window.addEventListener("DOMContentLoaded", async () => {
     if (location.hash.length > 1) {
       try { current = parseSfen(decodeURIComponent(location.hash.slice(1))); } catch { /* keep default */ }
     }
@@ -438,6 +477,14 @@ if (typeof document !== "undefined") {
         $("outcome").textContent = "position notation error: " + e.message;
       }
     };
+    window.addEventListener("hashchange", () => {
+      if (location.hash.length > 1) {
+        try {
+          const next = parseSfen(decodeURIComponent(location.hash.slice(1)));
+          if (toSfen(next) !== toSfen(current)) { history.push(current); current = next; render(); }
+        } catch { /* ignore bad hash */ }
+      }
+    });
     $("back").onclick = () => { if (history.length) { current = history.pop(); render(); } };
     $("reset").onclick = () => { history.push(current); current = parseSfen("2k/3/K2 b SPsp"); render(); };
     render();

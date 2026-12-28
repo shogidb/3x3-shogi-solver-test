@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>3x3 shogi strong solving (SSPP subspace)</title>
+<title>3x3 shogi strong solving</title>
 <style>
   body { font-family: sans-serif; margin: 1rem; line-height: 1.5; }
   #board { display: grid; grid-template-columns: repeat(3, 4rem); gap: 2px; margin: 1rem 0; }
@@ -20,11 +20,28 @@
 </head>
 <body>
 <h1>3x3 shogi strong solving</h1>
-<p>Exact results by retrograde analysis for every position of the
-2 pawns + 2 silvers + 2 kings subspace (board plus hands): outcome,
-distance to mate \(d\) in plies, and optimal moves. Click a legal move
-to go to the resulting position. Optimal moves are outlined in green.
-The board alone has \(29^9 \approx 1.45 \times 10^{13}\) configurations.</p>
+<p>Exact results by retrograde analysis for every position (board plus
+hands) of the material signatures shipped with this page: outcome,
+distance to mate \(d\) in plies, and optimal moves, including
+continuous-check (perpetual check) repetition wins/losses. Click a
+legal move to go to the resulting position. Optimal moves are outlined
+in green. Tablebases are loaded on demand per signature; the shipped
+signatures cover every piece kind (rook, bishop, gold, silver, knight,
+lance, pawn). Full per-signature results for all solved signatures are
+in the repository logs, with tablebase distribution via GitHub
+Releases forthcoming. The board alone has
+\(29^9 \approx 1.45 \times 10^{13}\) configurations.</p>
+<h2>Example positions by signature</h2>
+<ul>
+<li><a href="#2k%2F3%2FK2%20b%20SPsp">SSPP</a> (silver+pawn initial position): <code>2k/3/K2 b SPsp</code>, sente wins in 27 plies</li>
+<li><a href="#g1k%2F3%2FKR1%20b%20Bs">RBGS</a> (rook, bishop, gold, silver): <code>g1k/3/KR1 b Bs</code>, sente wins in 9 plies</li>
+<li><a href="#2k%2F3%2FK2%20b%20GSnl">GSNL</a> (gold, silver, knight, lance): <code>2k/3/K2 b GSnl</code>, sente wins in 1 ply</li>
+<li><a href="#p1k%2F3%2FKR1%20b%20Bp">RBPP</a> (rook, bishop, pawns): <code>p1k/3/KR1 b Bp</code>, sente wins in 7 plies</li>
+<li><a href="#n1k%2F3%2FKR1%20b%20Bl">RBNL</a> (rook, bishop, knight, lance): <code>n1k/3/KR1 b Bl</code>, sente wins in 9 plies</li>
+<li><a href="#2k%2F1s1%2FKB1%20b%20Gn">BGSN</a> (bishop, gold, silver, knight): <code>2k/1s1/KB1 b Gn</code>, sente wins in 21 plies</li>
+<li><a href="#2k%2FS2%2FK2%20b%20Ssp">SSSP</a> (three silvers and a pawn (max DTM 62 signature)): <code>2k/S2/K2 b Ssp</code>, sente wins in 3 plies</li>
+<li><a href="#s1k%2F3%2FKR1%20b%20Bp">RBSP</a> (rook, bishop, silver, pawn (largest 4-piece signature)): <code>s1k/3/KR1 b Bp</code>, sente wins in 9 plies</li>
+</ul>
 <p id="status">Loading…</p>
 <div id="board"></div>
 <p id="hands"></p>

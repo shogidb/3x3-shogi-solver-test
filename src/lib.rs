@@ -2559,15 +2559,26 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
     }
     impl Memo {
         fn new() -> Self {
+            // SH33_PERP_RESERVE=<states>: pre-size hash memo to
+            // avoid doubling-copy peaks on huge signatures.
+            let reserve: usize = std::env::var("SH33_PERP_RESERVE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let table_len = if reserve > 0 {
+                (reserve * 2).next_power_of_two()
+            } else {
+                1 << 16
+            };
             Memo {
-                table: vec![0; 1 << 16],
+                table: vec![0; table_len],
                 arena: Vec::new(),
                 offsets: Vec::new(),
                 lens: Vec::new(),
-                values: Vec::new(),
-                flags: Vec::new(),
+                values: Vec::with_capacity(reserve),
+                flags: Vec::with_capacity(reserve),
                 hash_mode: std::env::var_os("SH33_PERP_HASH_MEMO").is_some(),
-                hashes: Vec::new(),
+                hashes: Vec::with_capacity(reserve),
                 mmap_ptr: std::ptr::null_mut(),
                 mmap_len: 0,
                 mmap_slots: 0,

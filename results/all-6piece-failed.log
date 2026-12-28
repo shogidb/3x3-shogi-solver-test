@@ -16,3 +16,6 @@ positions 161832560 exceeds limit 155000000 (needs leaner method)
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 material RBGSNP status 9 
 material RBBGSL status 9 
+material RRBSLP status 9 
+material RRBSNL status 9 
+material RRBBNP status 9 

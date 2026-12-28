@@ -2547,6 +2547,8 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         // expose it. Used only for signatures that OOM otherwise.
         hash_mode: bool,
         hashes: Vec<u128>,
+        hashes64: Vec<u64>,
+        hash64_mode: bool,
         // SSD-backed hash memo (SH33_PERP_MMAP=<path>): open-
         // addressing table of 16 B slots (hash, value, flag) in a
         // memory-mapped file, for signatures whose history-state
@@ -2578,7 +2580,9 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 values: Vec::with_capacity(reserve),
                 flags: Vec::with_capacity(reserve),
                 hash_mode: std::env::var_os("SH33_PERP_HASH_MEMO").is_some(),
-                hashes: Vec::with_capacity(reserve),
+                hashes: Vec::with_capacity(if std::env::var_os("SH33_PERP_HASH64").is_some() { 0 } else { reserve }),
+                hashes64: Vec::with_capacity(reserve),
+                hash64_mode: std::env::var_os("SH33_PERP_HASH64").is_some(),
                 mmap_ptr: std::ptr::null_mut(),
                 mmap_len: 0,
                 mmap_slots: 0,
@@ -2722,7 +2726,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 }
                 let id = (entry - 1) as usize;
                 let hit = if self.hash_mode {
-                    self.hashes[id] == Self::hash128(key)
+                    if self.hash64_mode { self.hashes64[id] == h } else { self.hashes[id] == Self::hash128(key) }
                 } else {
                     self.key_of(id) == key
                 };
@@ -2741,7 +2745,9 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 let mut new_table = vec![0u32; self.table.len() * 2];
                 let mask = new_table.len() - 1;
                 for id in 0..self.values.len() {
-                    let h = if self.hash_mode {
+                    let h = if self.hash_mode && self.hash64_mode {
+                        self.hashes64[id]
+                    } else if self.hash_mode {
                         self.hashes[id] as u64
                     } else {
                         Self::hash(self.key_of(id))
@@ -2756,7 +2762,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             }
             let id = self.values.len();
             if self.hash_mode {
-                self.hashes.push(Self::hash128(key));
+                if self.hash64_mode { self.hashes64.push(Self::hash(key) | 1); } else { self.hashes.push(Self::hash128(key)); }
             } else {
                 self.offsets.push(self.arena.len() as u32);
                 self.lens.push(key.len() as u16);
@@ -2874,9 +2880,11 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                                 }
                             }
                         }
-                        exit
+                        // Staying in the region delays longer than
+                        // any immediate exit; order accordingly.
+                        100 + exit
                     } else {
-                        30
+                        100
                     }
                 };
                 moves.push((estimate, next, gives_check, value, dtm, perpetual));

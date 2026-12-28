@@ -1669,11 +1669,20 @@ fn solve_lean(material: [u8; 7], store: KeyStore, threads: usize) -> Solution {
     let t0 = std::time::Instant::now();
     let pack = LeanPack::new(material);
     let n = store.len();
-    let mut packed: Vec<u64> = Vec::with_capacity(n);
+    // Convert in place reusing the store's lo array: allocating a
+    // separate packed vec alongside the store would add ~1.6 GB to
+    // peak at 203M positions and OOM in the 6 GB cgroup.
+    let KeyStore { mut lo, hi, top } = store;
     for i in 0..n {
-        packed.push(pack.pack(store.get(i)));
+        let k = lo[i] as u128
+            | ((hi[i] as u128) << 64)
+            | ((((top[i / 64] >> (i % 64)) & 1) as u128) << 96);
+        lo[i] = pack.pack(k);
     }
-    drop(store);
+    drop(hi);
+    drop(top);
+    lo.truncate(n);
+    let packed = lo;
     let index = LeanIndex::build(&packed);
     let threads = threads.min(n.max(1));
     let chunk = n.div_ceil(threads * 16).max(1);
@@ -1754,11 +1763,14 @@ fn solve_lean(material: [u8; 7], store: KeyStore, threads: usize) -> Solution {
         remaining[base..base + part_degree.len()].copy_from_slice(&part_degree);
         base += part_degree.len();
     }
-    let mut reverse_offsets = vec![0u32; n + 1];
-    for i in 0..=n {
-        reverse_offsets[i] = in_degree[i].load(Ordering::Relaxed);
-    }
-    drop(in_degree);
+    // Reinterpret in_degree as reverse_offsets in place (same
+    // layout); a second offsets array would add ~0.8 GB transient.
+    let mut reverse_offsets: Vec<u32> = {
+        let mut deg = std::mem::ManuallyDrop::new(in_degree);
+        unsafe {
+            Vec::from_raw_parts(deg.as_mut_ptr() as *mut u32, deg.len(), deg.capacity())
+        }
+    };
     for i in 0..n {
         reverse_offsets[i + 1] += reverse_offsets[i];
     }

@@ -2538,6 +2538,15 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         lens: Vec<u16>,
         values: Vec<i32>,
         flags: Vec<i8>, // 0 exact, 1 lower bound, 2 upper bound
+        // Hash-only mode (SH33_PERP_HASH_MEMO): store only the
+        // 64-bit state hash instead of the key in the arena.
+        // ~16 B/state instead of ~100 B; a collision would need
+        // two distinct states with equal 64-bit hash (birthday
+        // bound ~1e-4 at 5e7 states... squared: ~7e-5), and the
+        // resulting DTM parity/bounds checks would almost surely
+        // expose it. Used only for signatures that OOM otherwise.
+        hash_mode: bool,
+        hashes: Vec<u64>,
     }
     impl Memo {
         fn new() -> Self {
@@ -2548,6 +2557,8 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 lens: Vec::new(),
                 values: Vec::new(),
                 flags: Vec::new(),
+                hash_mode: std::env::var_os("SH33_PERP_HASH_MEMO").is_some(),
+                hashes: Vec::new(),
             }
         }
         fn hash(key: &[u32]) -> u64 {
@@ -2563,15 +2574,21 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             &self.arena[off..off + self.lens[id] as usize]
         }
         fn get(&self, key: &[u32]) -> Option<(i32, i8)> {
+            let h = Self::hash(key);
             let mask = self.table.len() - 1;
-            let mut slot = (Self::hash(key) as usize) & mask;
+            let mut slot = (h as usize) & mask;
             loop {
                 let entry = self.table[slot];
                 if entry == 0 {
                     return None;
                 }
                 let id = (entry - 1) as usize;
-                if self.key_of(id) == key {
+                let hit = if self.hash_mode {
+                    self.hashes[id] == h
+                } else {
+                    self.key_of(id) == key
+                };
+                if hit {
                     return Some((self.values[id], self.flags[id]));
                 }
                 slot = (slot + 1) & mask;
@@ -2582,7 +2599,12 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 let mut new_table = vec![0u32; self.table.len() * 2];
                 let mask = new_table.len() - 1;
                 for id in 0..self.values.len() {
-                    let mut slot = (Self::hash(self.key_of(id)) as usize) & mask;
+                    let h = if self.hash_mode {
+                        self.hashes[id]
+                    } else {
+                        Self::hash(self.key_of(id))
+                    };
+                    let mut slot = (h as usize) & mask;
                     while new_table[slot] != 0 {
                         slot = (slot + 1) & mask;
                     }
@@ -2591,9 +2613,13 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 self.table = new_table;
             }
             let id = self.values.len();
-            self.offsets.push(self.arena.len() as u32);
-            self.lens.push(key.len() as u16);
-            self.arena.extend_from_slice(key);
+            if self.hash_mode {
+                self.hashes.push(Self::hash(key));
+            } else {
+                self.offsets.push(self.arena.len() as u32);
+                self.lens.push(key.len() as u16);
+                self.arena.extend_from_slice(key);
+            }
             self.values.push(value);
             self.flags.push(flag);
             let mask = self.table.len() - 1;

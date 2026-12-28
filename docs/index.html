@@ -17,14 +17,14 @@
   #moves button.optimal { outline: 3px solid #2a7; font-weight: bold; }
   #moves button.illegal { color: #999; text-decoration: line-through; cursor: not-allowed; }
   input#sfen { width: 22rem; font-family: monospace; }
-  #hardest-list-4, #hardest-list-5 { columns: 2; font-size: 0.9rem; }
+  #hardest-list-4, #hardest-list-5, #hardest-list-6 { columns: 2; font-size: 0.9rem; }
 </style>
 </head>
 <body>
 <h1>3x3 shogi strong solving</h1>
 <p>Exact results by retrograde analysis for every position (board plus
 hands) of every 4-piece and 5-piece material signature
-(196 + 402 signatures): outcome,
+(196 + 402 signatures; 6-piece results below): outcome,
 distance to the end of the game \(d\) in plies (including wins by forced continuous-check repetition), and optimal moves.
 Continuous-check repetition is an illegal move: if a move would
 complete it given the play history, it is shown as illegal and cannot
@@ -52,8 +52,8 @@ sente uppercase, gote lowercase, <code>+</code> for promoted pieces,
 then turn <code>b</code>/<code>w</code>, then hands.
 Example: <code>2k/3/K2 b SPsp</code> (the silver+pawn initial position) is a sente win in 27 plies.</p>
 <h2>Hardest position of every signature</h2>
-<p>Each material signature is a different game; for all 598 solved
-signatures (196 four-piece + 402 five-piece), the sente-to-move
+<p>Each material signature is a different game; for all 1326 solved
+signatures (196 four-piece + 402 five-piece + 728 six-piece), the sente-to-move
 position with the longest forced win, sorted by distance to mate.
 Filter by signature (e.g. <code>RB</code> or <code>SSSPP</code>):</p>
 <p><input id="hardest-filter" aria-label="Filter signatures" placeholder="filter signatures"></p>
@@ -61,6 +61,17 @@ Filter by signature (e.g. <code>RB</code> or <code>SSSPP</code>):</p>
 <ul id="hardest-list-4"></ul></details>
 <details id="hardest-5"><summary>5-piece signatures (402)</summary>
 <ul id="hardest-list-5"></ul></details>
+<details id="hardest-6"><summary>6-piece signatures (728 of 729 solved; RBSNLP pending)</summary>
+<ul id="hardest-list-6"></ul></details>
+<p>6-piece tablebases are not yet downloadable in this UI: the raw
+tablebases total ~55 GB (zstd ~5-6 GB estimated), far beyond the 1 GB
+GitHub Pages site limit that already holds the 4- and 5-piece tables
+(~595 MB). Distribution design (selective bundling / external hosting)
+is pending; the hardest positions above are from the solved 6-piece
+results (mate DTM; exact continuous-check DTM conversion pending, so
+a perpetual-check line could in principle exceed the listed distance).
+<code>RBSNLP</code> (202,907,940 canonical positions) is the one
+remaining unsolved 6-piece signature.</p>
 <h2>Sweep results so far</h2>
 <p>Strong solving by material signature (multiset of non-king pieces,
 within real shogi piece caps), canonical positions under the symmetry
@@ -71,9 +82,8 @@ group. The SSPP (silver+pawn) subspace above has max distance to mate
 128,783,909 canonical positions, max DTM 62 plies (SSSP).</li>
 <li>5 pieces: <strong>402/402 signatures complete</strong>,
 2,049,352,625 canonical positions, max DTM 94 plies (SSSPP).</li>
-<li>6 pieces: <strong>in progress</strong> (106/729 signatures,
-1,595,639,279 canonical positions so far), max DTM already
-121 plies (SSNNLP).</li>
+<li>6 pieces: <strong>728/729 signatures solved</strong>
+(RBSNLP pending), max mate DTM 121 plies (SSNNLP).</li>
 </ul>
 <p>Per-signature results are in the repository
 (<code>results/all-4piece.log</code>, <code>results/all-5piece.log</code>,

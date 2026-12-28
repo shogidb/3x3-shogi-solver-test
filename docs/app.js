@@ -611,9 +611,9 @@ if (typeof document !== "undefined") {
       if (!res.ok) throw new Error("hardest.json fetch failed");
       const data = await res.json();
       const items = [];
-      for (const size of ["4", "5"]) {
+      for (const size of ["4", "5", "6"]) {
         const ul = $("hardest-list-" + size);
-        for (const e of data[size]) {
+        for (const e of data[size] || []) {
           const li = document.createElement("li");
           const head = document.createElement("a");
           head.href = "#" + encodeURIComponent(e.first.sfens[0]);
@@ -622,7 +622,7 @@ if (typeof document !== "undefined") {
           li.appendChild(document.createTextNode(
             ` ${e.first.dtm} plies` +
             (e.max_dtm !== e.first.dtm ? ` (max DTM ${e.max_dtm})` : "") +
-            (e.v4 === false ? " (v3, conversion pending)" : "")));
+            (e.v4 === false ? " (mate DTM; exact-DTM conversion pending)" : "")));
           // All positions tied for 1st, then 2nd (distinct DTM).
           for (const [label, tier] of [["1st", e.first], ["2nd", e.second]]) {
             if (!tier || tier.dtm === null) continue;
@@ -631,7 +631,9 @@ if (typeof document !== "undefined") {
             sum.textContent = `${label}: ${tier.dtm} plies × ${tier.sfens.length}`;
             det.appendChild(sum);
             const sub = document.createElement("ul");
-            for (const sfen of tier.sfens) {
+            det.addEventListener("toggle", () => {
+              if (!det.open || sub.childElementCount) return;
+              for (const sfen of tier.sfens) {
               const sli = document.createElement("li");
               const a = document.createElement("a");
               a.href = "#" + encodeURIComponent(sfen);
@@ -640,7 +642,8 @@ if (typeof document !== "undefined") {
               a.appendChild(code);
               sli.appendChild(a);
               sub.appendChild(sli);
-            }
+              }
+            }, { once: false });
             det.appendChild(sub);
             li.appendChild(det);
           }
@@ -653,7 +656,7 @@ if (typeof document !== "undefined") {
         const q = e.target.value.trim().toUpperCase();
         for (const li of items)
           li.style.display = !q || li.dataset.sig.includes(q) ? "" : "none";
-        if (q) { $("hardest-5").open = true; $("hardest-4").open = true; }
+        if (q) { $("hardest-6").open = true; $("hardest-5").open = true; $("hardest-4").open = true; }
       });
     } catch (e) {
       $("hardest-5").querySelector("summary").textContent =

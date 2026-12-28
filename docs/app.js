@@ -458,7 +458,7 @@ function repetitionKind(positions, next) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { parseSfen, toSfen, legalMoves, apply, moveToUsi, canonicalKey, inCheck, decodeTable, lookup, signatureOf, AVAILABLE, SIG4, SIG5, tableUrl, repetitionKind };
+  module.exports = { parseSfen, toSfen, legalMoves, apply, moveToUsi, canonicalKey, mirror, inCheck, decodeTable, lookup, signatureOf, AVAILABLE, SIG4, SIG5, tableUrl, repetitionKind };
 }
 
 // ---- UI ----
@@ -696,6 +696,14 @@ if (typeof document !== "undefined") {
         gameResult = prev.gameResult;
         render();
       }
+    };
+    $("mirror").onclick = () => {
+      // Mirror the whole session (current + history) so outcome,
+      // DTM, optimal moves and repetition adjudication stay
+      // consistent; the mirrored position is symmetry-equivalent.
+      current = mirror(current);
+      for (const h of history) h.pos = mirror(h.pos);
+      render();
     };
     $("reset").onclick = () => {
       current = parseSfen("2k/3/K2 b SPsp");

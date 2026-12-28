@@ -2568,7 +2568,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
             let table_len = if reserve > 0 {
-                (reserve * 2).next_power_of_two()
+                (reserve * 5 / 4).next_power_of_two()
             } else {
                 1 << 16
             };

@@ -2615,6 +2615,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         pos_index: &'a std::collections::HashMap<u128, u32>,
         attacker: u8,
         memo: Memo,
+        memo_cap: Option<usize>,
     }
     impl Search<'_> {
         /// (value, dtm, perpetual) of a full position, via canonical key.
@@ -2842,6 +2843,15 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             // any existing entry is unnecessary: a state is solved
             // once per window in practice, and duplicate inserts
             // would shadow in the table. Guard against duplicates.
+            // Optional memo cap (SH33_PERP_MEMO_CAP, in states):
+            // clearing the memo bounds memory on signatures whose
+            // history-state space explodes, at the cost of
+            // recomputation. Values are unaffected.
+            if let Some(cap) = self.memo_cap {
+                if self.memo.values.len() >= cap {
+                    self.memo = Memo::new();
+                }
+            }
             if self.memo.get(state).is_none() {
                 self.memo.insert(state, result, flag);
             }
@@ -2863,6 +2873,9 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                         pos_index: &pos_index,
                         attacker,
                         memo: Memo::new(),
+                        memo_cap: std::env::var("SH33_PERP_MEMO_CAP")
+                            .ok()
+                            .and_then(|v| v.parse().ok()),
                     };
                     let mut results = Vec::new();
                     for i in 0..solution.keys.len() {

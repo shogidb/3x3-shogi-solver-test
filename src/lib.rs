@@ -2537,6 +2537,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         offsets: Vec<u32>,
         lens: Vec<u16>,
         values: Vec<i32>,
+        flags: Vec<i8>, // 0 exact, 1 lower bound, 2 upper bound
     }
     impl Memo {
         fn new() -> Self {
@@ -2546,6 +2547,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 offsets: Vec::new(),
                 lens: Vec::new(),
                 values: Vec::new(),
+                flags: Vec::new(),
             }
         }
         fn hash(key: &[u32]) -> u64 {
@@ -2560,7 +2562,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             let off = self.offsets[id] as usize;
             &self.arena[off..off + self.lens[id] as usize]
         }
-        fn get(&self, key: &[u32]) -> Option<i32> {
+        fn get(&self, key: &[u32]) -> Option<(i32, i8)> {
             let mask = self.table.len() - 1;
             let mut slot = (Self::hash(key) as usize) & mask;
             loop {
@@ -2570,12 +2572,12 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 }
                 let id = (entry - 1) as usize;
                 if self.key_of(id) == key {
-                    return Some(self.values[id]);
+                    return Some((self.values[id], self.flags[id]));
                 }
                 slot = (slot + 1) & mask;
             }
         }
-        fn insert(&mut self, key: &[u32], value: i32) {
+        fn insert(&mut self, key: &[u32], value: i32, flag: i8) {
             if (self.values.len() + 1) * 2 > self.table.len() {
                 let mut new_table = vec![0u32; self.table.len() * 2];
                 let mask = new_table.len() - 1;
@@ -2593,6 +2595,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             self.lens.push(key.len() as u16);
             self.arena.extend_from_slice(key);
             self.values.push(value);
+            self.flags.push(flag);
             let mask = self.table.len() - 1;
             let mut slot = (Self::hash(key) as usize) & mask;
             while self.table[slot] != 0 {
@@ -2631,15 +2634,33 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 self.solution.perpetual[idx],
             )
         }
-        /// Plies until the attacker wins from the last position of
-        /// `history` (residual indices, check flag of the move from
-        /// each entry in bit 31), or INF if the defender can avoid
-        /// losing.
-        fn solve(&mut self, history: &mut Vec<u32>) -> i32 {
-            if let Some(v) = self.memo.get(history) {
-                return v;
+        /// Plies until the attacker wins from an abstract history
+        /// state, or INF if the defender can avoid losing. State:
+        /// `state[0]` = current residual index; `state[1..]` =
+        /// entries sorted by residual index, each packing
+        /// index | count<<24 | attacker-all-checks<<26 |
+        /// defender-all-checks<<27, where count is occurrences so
+        /// far (1..=3) and the flags say whether that player's
+        /// moves since the first occurrence were all checks. This
+        /// is a sufficient statistic of the full history for
+        /// repetition adjudication (the interval of a fourfold
+        /// repetition starts at the first occurrence), and it
+        /// collapses histories that the naive sequence state
+        /// distinguishes.
+        fn solve(&mut self, state: &[u32], mut alpha: i32, mut beta: i32) -> i32 {
+            let alpha_orig = alpha;
+            let beta_orig = beta;
+            if let Some((v, flag)) = self.memo.get(state) {
+                match flag {
+                    0 => return v,
+                    1 => alpha = alpha.max(v),
+                    _ => beta = beta.min(v),
+                }
+                if alpha >= beta {
+                    return v;
+                }
             }
-            let pos = self.positions[(*history.last().unwrap() & 0x7fff_ffff) as usize];
+            let pos = self.positions[state[0] as usize];
             let mover = pos.turn;
             let mut best = if mover == self.attacker { INF } else { -INF };
             let mut any_legal = false;
@@ -2648,7 +2669,6 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 let gives_check = in_check(&next, next.turn);
                 let (value, dtm, perpetual) = self.classify(&next);
                 let move_value = if value != 0 {
-                    // Mate terminal: next side to move wins/loses.
                     let winner = if value == 1 { next.turn } else { 1 - next.turn };
                     if winner == self.attacker {
                         dtm as i32 + 1
@@ -2667,38 +2687,24 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                         INF // opponent's perpetual region
                     } else {
                         let next_idx = self.pos_index[&next.key()];
-                        // Fourfold repetition?
-                        let mut occ: Vec<usize> = Vec::new();
-                        for (i, &e) in history.iter().enumerate() {
-                            if e & 0x7fff_ffff == next_idx {
-                                occ.push(i);
-                            }
-                        }
-                        if occ.len() >= 3 {
-                            let start = occ[occ.len() - 3];
-                            let mut mover_all_checks = gives_check;
-                            let mut opp_all_checks = true;
-                            let mut opp_moves = 0;
-                            for i in start..history.len() - 1 {
-                                let turn_i =
-                                    self.positions[(history[i] & 0x7fff_ffff) as usize].turn;
-                                let gave_check = history[i] >> 31 == 1;
-                                if turn_i == mover {
-                                    if !gave_check {
-                                        mover_all_checks = false;
-                                    }
-                                } else {
-                                    opp_moves += 1;
-                                    if !gave_check {
-                                        opp_all_checks = false;
-                                    }
-                                }
-                            }
-                            if mover_all_checks {
+                        let entries = &state[1..];
+                        let found = entries
+                            .binary_search_by_key(&next_idx, |e| e & 0x00ff_ffff)
+                            .ok();
+                        let count = found.map(|j| (entries[j] >> 24) & 3).unwrap_or(0);
+                        if count >= 3 {
+                            let entry = entries[found.unwrap()];
+                            let a_flag = entry >> 26 & 1 == 1;
+                            let d_flag = entry >> 27 & 1 == 1;
+                            let (mover_all, opp_all) = if mover == self.attacker {
+                                (a_flag && gives_check, d_flag)
+                            } else {
+                                (d_flag && gives_check, a_flag)
+                            };
+                            if mover_all {
                                 continue; // illegal: continuous-check repetition
                             }
-                            if opp_all_checks && opp_moves > 0 {
-                                // Opponent loses by continuous check.
+                            if opp_all {
                                 if mover == self.attacker {
                                     1
                                 } else {
@@ -2708,14 +2714,42 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                                 INF // ordinary repetition: draw
                             }
                         } else {
-                            let last = history.len() - 1;
-                            if gives_check {
-                                history[last] |= 1 << 31;
+                            let mut new_state: Vec<u32> =
+                                Vec::with_capacity(state.len() + 1);
+                            new_state.push(next_idx);
+                            let clear_bit = if gives_check {
+                                0
+                            } else if mover == self.attacker {
+                                1 << 26
+                            } else {
+                                1 << 27
+                            };
+                            let mut inserted = false;
+                            for &entry in entries {
+                                let idx = entry & 0x00ff_ffff;
+                                if idx == next_idx {
+                                    let c = ((entry >> 24) & 3) + 1;
+                                    new_state.push(
+                                        (entry & !clear_bit & !(3 << 24)) | (c << 24),
+                                    );
+                                    inserted = true;
+                                } else {
+                                    if !inserted && idx > next_idx {
+                                        new_state
+                                            .push(next_idx | (1 << 24) | (1 << 26) | (1 << 27));
+                                        inserted = true;
+                                    }
+                                    new_state.push(entry & !clear_bit);
+                                }
                             }
-                            history.push(next_idx);
-                            let v = self.solve(history);
-                            history.pop();
-                            history[last] &= 0x7fff_ffff;
+                            if !inserted {
+                                new_state.push(next_idx | (1 << 24) | (1 << 26) | (1 << 27));
+                            }
+                            let v = self.solve(
+                                &new_state,
+                                alpha.saturating_sub(1),
+                                beta.saturating_sub(1),
+                            );
                             if v >= INF {
                                 INF
                             } else {
@@ -2727,12 +2761,14 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 any_legal = true;
                 if mover == self.attacker {
                     best = best.min(move_value);
-                    if best == 1 {
+                    beta = beta.min(best);
+                    if best == 1 || alpha >= beta {
                         break;
                     }
                 } else {
                     best = best.max(move_value);
-                    if best >= INF {
+                    alpha = alpha.max(best);
+                    if best >= INF || alpha >= beta {
                         break;
                     }
                 }
@@ -2746,8 +2782,20 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             } else {
                 best
             };
-            let key = history.clone();
-            self.memo.insert(&key, result);
+            let flag = if result <= alpha_orig {
+                2
+            } else if result >= beta_orig {
+                1
+            } else {
+                0
+            };
+            // Only store exact values and bounds that improve on
+            // any existing entry is unnecessary: a state is solved
+            // once per window in practice, and duplicate inserts
+            // would shadow in the table. Guard against duplicates.
+            if self.memo.get(state).is_none() {
+                self.memo.insert(state, result, flag);
+            }
             result
         }
     }
@@ -2781,8 +2829,15 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                         if root_attacker != attacker {
                             continue;
                         }
-                        let mut history = vec![pos_index[&solution.keys[i]]];
-                        let v = search.solve(&mut history);
+                        if std::env::var_os("SH33_PERP_PER_ROOT").is_some() {
+                            search.memo = Memo::new();
+                        }
+                        let root_idx = pos_index[&solution.keys[i]];
+                        let state = vec![
+                            root_idx,
+                            root_idx | (1 << 24) | (1 << 26) | (1 << 27),
+                        ];
+                        let v = search.solve(&state, -INF, INF);
                         assert!(
                             v < INF,
                             "perpetual position {} has no finite DTM",

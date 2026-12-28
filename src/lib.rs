@@ -3223,6 +3223,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                         if std::env::var_os("SH33_PERP_PER_ROOT").is_some()
                             || (root_chunk > 0 && roots_done > 0 && roots_done % root_chunk == 0)
                         {
+                            eprintln!("[perpetual-dtm] roots {roots_done} states {}", search.memo.values.len());
                             search.memo = Memo::new();
                         }
                         roots_done += 1;
@@ -3231,7 +3232,26 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                         if search.cyclic[root_idx as usize] {
                             state.push(root_idx | (1 << 24) | (1 << 26) | (1 << 27));
                         }
-                        let v = search.solve(&state, -INF, INF);
+                        // MTD-f: null-window searches around a guess,
+                        // reusing memo bounds; far fewer states than
+                        // full-window alpha-beta on hard roots.
+                        let mut guess = 61;
+                        let mut lo = -INF;
+                        let mut hi = INF;
+                        let v = loop {
+                            let beta = guess.max(lo + 1);
+                            let g = search.solve(&state, beta - 1, beta);
+                            if g < beta {
+                                hi = g;
+                                guess = g;
+                            } else {
+                                lo = g;
+                                guess = g + 1;
+                            }
+                            if lo >= hi {
+                                break lo;
+                            }
+                        };
                         assert!(
                             v < INF,
                             "perpetual position {} has no finite DTM",

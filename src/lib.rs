@@ -4116,20 +4116,51 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             ckpt_done.len()
                         );
                     }
-                    let mut ckpt_file = ckpt_path.as_ref().map(|p| {
-                        std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(p)
-                            .expect("open checkpoint file")
-                    });
-                    let mut ckpt_record = |file: &mut Option<std::fs::File>, i: usize, v: i32| {
-                        if let Some(f) = file {
-                            use std::io::Write;
-                            writeln!(f, "{attacker} {i} {v}").expect("write checkpoint");
-                            f.flush().expect("flush checkpoint");
-                            f.sync_data().expect("sync checkpoint");
+                    // Batched checkpoint writes: syncing per root
+                    // dominated conversion time at 6 pieces (tens of
+                    // thousands of roots, ~15 ms per sync_data on
+                    // this VM vs ~1 ms of search per root). Buffer
+                    // 256 roots per write+sync; a crash redoes at
+                    // most 255 roots per attacker.
+                    struct Checkpoint {
+                        file: Option<std::fs::File>,
+                        attacker: u8,
+                        buf: String,
+                        pending: usize,
+                    }
+                    impl Checkpoint {
+                        fn record(&mut self, i: usize, v: i32) {
+                            if self.file.is_none() {
+                                return;
+                            }
+                            use std::fmt::Write as _;
+                            let _ = writeln!(self.buf, "{} {i} {v}", self.attacker);
+                            self.pending += 1;
+                            if self.pending >= 256 {
+                                self.flush();
+                            }
                         }
+                        fn flush(&mut self) {
+                            if let Some(f) = &mut self.file {
+                                use std::io::Write as _;
+                                f.write_all(self.buf.as_bytes()).expect("write checkpoint");
+                                f.sync_data().expect("sync checkpoint");
+                            }
+                            self.buf.clear();
+                            self.pending = 0;
+                        }
+                    }
+                    let mut ckpt = Checkpoint {
+                        file: ckpt_path.as_ref().map(|p| {
+                            std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(p)
+                                .expect("open checkpoint file")
+                        }),
+                        attacker,
+                        buf: String::new(),
+                        pending: 0,
                     };
                     if std::env::var_os("SH33_PERP_RETRO").is_some() {
                         let mut roots: Vec<(usize, Vec<u32>)> = Vec::new();
@@ -4159,13 +4190,14 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             eprintln!("[retrograde] roots {}/{}", results.len(), roots.len() + ckpt_done.len());
                             let part_results = search.retrograde(part);
                             for &(i, v) in &part_results {
-                                ckpt_record(&mut ckpt_file, i, v);
+                                ckpt.record(i, v);
                             }
                             results.extend(part_results);
                         }
                         for &(i, v) in &results {
                             assert!(v >= 0 && v < INF, "retrograde: root {i} unresolved {v}");
                         }
+                        ckpt.flush();
                         return results;
                     }
                     let mut results = Vec::new();
@@ -4228,7 +4260,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             "perpetual position {} has no finite DTM",
                             pos.to_sfen()
                         );
-                        ckpt_record(&mut ckpt_file, i, v);
+                        ckpt.record(i, v);
                         results.push((i, v));
                     }
                     eprintln!(
@@ -4236,6 +4268,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                         search.memo.values.len(),
                         search.memo.arena.len()
                     );
+                    ckpt.flush();
                     results
                 })
                 .unwrap()

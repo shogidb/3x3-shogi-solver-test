@@ -35,7 +35,7 @@ jobs:
           # redirect target), so the site bundles them same-origin.
           mkdir -p _site/tb4 _site/tb5
           for f in index.html app.js fzstd.js hardest.json; do
-            curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/main/docs/$f" -o "_site/$f"
+            curl -fsSL --retry 10 --retry-delay 15 --retry-all-errors "https://raw.githubusercontent.com/${{ github.repository }}/main/docs/$f" -o "_site/$f"
           done
           gh release download tb-4piece --repo "${{ github.repository }}" --dir _site/tb4 --pattern '*.tb.zst'
           gh release download tb-5piece --repo "${{ github.repository }}" --dir _site/tb5 --pattern '*.tb.zst'

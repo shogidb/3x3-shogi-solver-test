@@ -1534,6 +1534,354 @@ pub fn count_positions(material: [u8; 7]) -> usize {
     count
 }
 
+/// Lean packed key for one material signature: board (54 bits) +
+/// sente hand counts (only kinds present, field width sized to the
+/// signature count) + turn. Gote's hand is determined by the
+/// signature minus board pieces minus sente's hand. For 6-piece
+/// signatures this fits in 61 bits, vs 12.125 B/position for the
+/// generic key store — the difference that lets a ~203M-position
+/// signature fit in the VM's 6 GB cgroup.
+struct LeanPack {
+    material: [u8; 7],
+    /// (shift in 97-bit key, shift in packed key, bits) per kind.
+    fields: [(u32, u32, u32); 7],
+    turn_shift: u32,
+}
+
+impl LeanPack {
+    fn new(material: [u8; 7]) -> Self {
+        let mut fields = [(0, 0, 0); 7];
+        let mut shift = 54u32;
+        for kind in 0..7 {
+            let bits = if material[kind] == 0 {
+                0
+            } else {
+                32 - (material[kind] as u32).leading_zeros()
+            };
+            fields[kind] = (54 + HAND_OFFSET[kind], shift, bits);
+            shift += bits;
+        }
+        assert!(shift < 64, "lean pack overflow: {shift} bits");
+        LeanPack { material, fields, turn_shift: shift }
+    }
+
+    fn pack(&self, key: u128) -> u64 {
+        let mut p = (key as u64) & ((1u64 << 54) - 1);
+        for &(src, dst, bits) in &self.fields {
+            if bits > 0 {
+                let v = ((key >> src) & ((1u128 << bits) - 1)) as u64;
+                p |= v << dst;
+            }
+        }
+        if (key >> TURN_SHIFT) & 1 == 1 {
+            p |= 1u64 << self.turn_shift;
+        }
+        p
+    }
+
+    fn unpack(&self, p: u64) -> u128 {
+        let board_bits = p & ((1u64 << 54) - 1);
+        let mut key = board_bits as u128;
+        let mut board_counts = [0u8; 7];
+        for sq in 0..9 {
+            let c = ((board_bits >> (sq * 6)) & 0x3f) as u8;
+            if c != 0 && cell_kind(c) != KING {
+                board_counts[(cell_kind(c) - 1) as usize] += 1;
+            }
+        }
+        for kind in 0..7 {
+            let (_, dst, bits) = self.fields[kind];
+            let sente = if bits > 0 {
+                ((p >> dst) & ((1u64 << bits) - 1)) as u8
+            } else {
+                0
+            };
+            let gote = self.material[kind] - board_counts[kind] - sente;
+            key |= (sente as u128) << (54 + HAND_OFFSET[kind]);
+            key |= (gote as u128)
+                << (54 + HAND_BITS_PER_OWNER + HAND_OFFSET[kind]);
+        }
+        if (p >> self.turn_shift) & 1 == 1 {
+            key |= 1u128 << TURN_SHIFT;
+        }
+        key
+    }
+}
+
+/// Open-addressing index over lean packed keys, load factor 16/17.
+struct LeanIndex {
+    slots: Vec<u32>,
+}
+
+impl LeanIndex {
+    fn home(&self, p: u64) -> usize {
+        let x = p.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let x = (x.rotate_left(23) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+        ((x as u128 * self.slots.len() as u128) >> 64) as usize
+    }
+
+    fn build(packed: &[u64]) -> Self {
+        let capacity = (packed.len() * 17 / 16).max(16);
+        let mut index = LeanIndex { slots: vec![EMPTY_SLOT; capacity] };
+        for (i, &p) in packed.iter().enumerate() {
+            let mut slot = index.home(p);
+            while index.slots[slot] != EMPTY_SLOT {
+                slot += 1;
+                if slot == capacity {
+                    slot = 0;
+                }
+            }
+            index.slots[slot] = i as u32;
+        }
+        index
+    }
+
+    fn get(&self, p: u64, packed: &[u64]) -> Option<u32> {
+        let capacity = self.slots.len();
+        let mut slot = self.home(p);
+        loop {
+            let i = self.slots[slot];
+            if i == EMPTY_SLOT {
+                return None;
+            }
+            if packed[i as usize] == p {
+                return Some(i);
+            }
+            slot += 1;
+            if slot == capacity {
+                slot = 0;
+            }
+        }
+    }
+}
+
+/// Lean solve for oversized signatures: packed u64 keys, high-load
+/// index, two-pass reverse CSR, index dropped before retrograde.
+/// Peak ~27 B/position vs ~35 for the generic path. Results must
+/// agree exactly with `solve_canonical` (tested).
+fn solve_lean(material: [u8; 7], store: KeyStore, threads: usize) -> Solution {
+    let timing = std::env::var_os("SH33_TIMING").is_some();
+    let t0 = std::time::Instant::now();
+    let pack = LeanPack::new(material);
+    let n = store.len();
+    let mut packed: Vec<u64> = Vec::with_capacity(n);
+    for i in 0..n {
+        packed.push(pack.pack(store.get(i)));
+    }
+    drop(store);
+    let index = LeanIndex::build(&packed);
+    let threads = threads.min(n.max(1));
+    let chunk = n.div_ceil(threads * 16).max(1);
+    let num_chunks = n.div_ceil(chunk);
+
+    fn successors_lean(
+        p: u64,
+        pack: &LeanPack,
+        index: &LeanIndex,
+        packed: &[u64],
+        move_buf: &mut Vec<Move>,
+        seen: &mut Vec<u32>,
+    ) {
+        let k = pack.unpack(p);
+        let pos = Position::from_key(k);
+        seen.clear();
+        legal_moves_into(&pos, move_buf);
+        let mut succ: [u64; 32] = [0; 32];
+        let mut n_succ = 0usize;
+        for &mv in move_buf.iter() {
+            let nk = canonical_key_from_key(next_key(&pos, k, mv));
+            let sp = pack.pack(nk);
+            if !succ[..n_succ].contains(&sp) && n_succ < succ.len() {
+                succ[n_succ] = sp;
+                n_succ += 1;
+            }
+        }
+        for &sp in &succ[..n_succ] {
+            if let Some(j) = index.get(sp, packed) {
+                if !seen.contains(&j) {
+                    seen.push(j);
+                }
+            }
+        }
+    }
+
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    let mut remaining: Vec<u8> = vec![0; n];
+    let in_degree: Vec<AtomicU32> = (0..=n).map(|_| AtomicU32::new(0)).collect();
+    let next_chunk = AtomicUsize::new(0);
+    let mut parts: Vec<(usize, Vec<u8>)> = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..threads {
+            let tx = tx.clone();
+            let index = &index;
+            let packed = &packed;
+            let pack = &pack;
+            let next_chunk = &next_chunk;
+            let in_degree = &in_degree;
+            scope.spawn(move || {
+                let mut move_buf: Vec<Move> = Vec::with_capacity(32);
+                let mut seen: Vec<u32> = Vec::new();
+                loop {
+                    let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if chunk_idx >= num_chunks {
+                        break;
+                    }
+                    let start = chunk_idx * chunk;
+                    let end = (start + chunk).min(n);
+                    let mut out_degree = Vec::with_capacity(end - start);
+                    for i in start..end {
+                        successors_lean(packed[i], pack, index, packed, &mut move_buf, &mut seen);
+                        out_degree.push(u8::try_from(seen.len()).expect("out-degree exceeds u8"));
+                        for &j in &seen {
+                            in_degree[j as usize + 1].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    tx.send((chunk_idx, out_degree)).unwrap();
+                }
+            });
+        }
+        drop(tx);
+        rx.into_iter().collect()
+    });
+    parts.sort_unstable_by_key(|part| part.0);
+    let mut base = 0usize;
+    for (_, part_degree) in parts {
+        remaining[base..base + part_degree.len()].copy_from_slice(&part_degree);
+        base += part_degree.len();
+    }
+    let mut reverse_offsets = vec![0u32; n + 1];
+    for i in 0..=n {
+        reverse_offsets[i] = in_degree[i].load(Ordering::Relaxed);
+    }
+    drop(in_degree);
+    for i in 0..n {
+        reverse_offsets[i + 1] += reverse_offsets[i];
+    }
+    let total_edges = reverse_offsets[n] as usize;
+    if timing {
+        eprintln!("[timing] lean pass1 edges {total_edges}: {:.3}s", t0.elapsed().as_secs_f64());
+    }
+    let cursors: Vec<AtomicU32> = {
+        let mut offsets = std::mem::ManuallyDrop::new(std::mem::take(&mut reverse_offsets));
+        unsafe {
+            Vec::from_raw_parts(offsets.as_mut_ptr() as *mut AtomicU32, offsets.len(), offsets.capacity())
+        }
+    };
+    let mut reverse_edges = vec![0u32; total_edges];
+    struct SyncPtr(*mut u32);
+    unsafe impl Sync for SyncPtr {}
+    let out_ptr = SyncPtr(reverse_edges.as_mut_ptr());
+    let next_chunk = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let index = &index;
+            let packed = &packed;
+            let pack = &pack;
+            let next_chunk = &next_chunk;
+            let cursors = &cursors;
+            let out_ptr = &out_ptr;
+            scope.spawn(move || {
+                let mut move_buf: Vec<Move> = Vec::with_capacity(32);
+                let mut seen: Vec<u32> = Vec::new();
+                loop {
+                    let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if chunk_idx >= num_chunks {
+                        break;
+                    }
+                    let start = chunk_idx * chunk;
+                    let end = (start + chunk).min(n);
+                    for i in start..end {
+                        successors_lean(packed[i], pack, index, packed, &mut move_buf, &mut seen);
+                        for &j in &seen {
+                            let slot = cursors[j as usize].fetch_add(1, Ordering::Relaxed);
+                            unsafe {
+                                *out_ptr.0.add(slot as usize) = i as u32;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    reverse_offsets = {
+        let mut cursors = std::mem::ManuallyDrop::new(cursors);
+        unsafe {
+            Vec::from_raw_parts(cursors.as_mut_ptr() as *mut u32, cursors.len(), cursors.capacity())
+        }
+    };
+    for i in (1..=n).rev() {
+        reverse_offsets[i] = reverse_offsets[i - 1];
+    }
+    reverse_offsets[0] = 0;
+    drop(index);
+    if timing {
+        eprintln!("[timing] lean reverse CSR: {:.3}s", t0.elapsed().as_secs_f64());
+    }
+
+    let mut value = vec![0i8; n];
+    let mut dtm = vec![-1i16; n];
+    let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+    for i in 0..n {
+        if remaining[i] == 0 {
+            value[i] = -1;
+            dtm[i] = 0;
+            queue.push_back(i as u32);
+        }
+    }
+    while let Some(j) = queue.pop_front() {
+        let j = j as usize;
+        for &pi in &reverse_edges[reverse_offsets[j] as usize..reverse_offsets[j + 1] as usize] {
+            let p = pi as usize;
+            if value[p] != 0 {
+                continue;
+            }
+            if value[j] == -1 {
+                value[p] = 1;
+                dtm[p] = dtm[j] + 1;
+                queue.push_back(pi);
+            } else {
+                remaining[p] -= 1;
+                if remaining[p] == 0 {
+                    value[p] = -1;
+                    dtm[p] = dtm[j] + 1;
+                    queue.push_back(pi);
+                }
+            }
+        }
+    }
+    drop(reverse_edges);
+    drop(reverse_offsets);
+    drop(remaining);
+    drop(queue);
+    if timing {
+        eprintln!("[timing] lean retrograde done: {:.3}s", t0.elapsed().as_secs_f64());
+    }
+    // Rebuild generic store/index for perpetual classification.
+    let mut store = KeyStore::with_capacity(n);
+    for &p in &packed {
+        store.push(pack.unpack(p));
+    }
+    drop(packed);
+    let index = KeyIndex::build_with(n, |i| store.get(i));
+    let perpetual = classify_perpetual(&store, &index, &value, true);
+    drop(index);
+    let mut keys = Vec::with_capacity(n);
+    for i in 0..n {
+        keys.push(store.get(i));
+    }
+    drop(store);
+    Solution {
+        material,
+        keys,
+        index: std::sync::OnceLock::new(),
+        value,
+        dtm,
+        perpetual,
+        edges: total_edges,
+        canonical: true,
+    }
+}
+
 /// Solve with optional symmetry-group canonicalisation. With
 /// canonicalisation, only the smallest key of each symmetry orbit is
 /// stored; successors are mapped to their canonical representative.
@@ -1571,6 +1919,11 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
         eprintln!("[timing] enumerate {} positions: {:.3}s", store.len(), t0.elapsed().as_secs_f64());
     }
     let n = store.len();
+    // Oversized signatures (or SH33_LEAN=1) take the lean packed-key
+    // path, whose peak is ~27 B/position instead of ~35.
+    if canonical && (n > 155_000_000 || std::env::var_os("SH33_LEAN").is_some()) {
+        return solve_lean(material, store, threads);
+    }
     // Refuse signatures that cannot fit in memory rather than dying
     // by OOM halfway (the sweep runner records and skips them; they
     // need a leaner method). Two-pass peak is ~35 B/position, so
@@ -4286,6 +4639,28 @@ mod tests {
         }
         for name in ["SSP", "GSP", "RBP", "BSL", "RNP"] {
             verify_fixed_point(material_from_str(name).unwrap());
+        }
+    }
+
+    #[test]
+    fn lean_matches_generic() {
+        // Lean packed-key path must agree exactly with the generic
+        // solver: same keys (as sets), values, DTM, perpetual class.
+        for name in ["SSPP", "BGSP", "GSSPP"] {
+            let material = material_from_str(name).unwrap();
+            let generic = solve_canonical(material, true);
+            let store = enumerate_canonical_store(material, 2);
+            let lean = solve_lean(material, store, 2);
+            assert_eq!(generic.len(), lean.len());
+            assert_eq!(generic.edges, lean.edges);
+            assert_eq!(generic.counts(), lean.counts());
+            assert_eq!(generic.perpetual_counts(), lean.perpetual_counts());
+            assert_eq!(generic.max_dtm(), lean.max_dtm());
+            let mut g: Vec<u128> = generic.keys.clone();
+            let mut l: Vec<u128> = lean.keys.clone();
+            g.sort_unstable();
+            l.sort_unstable();
+            assert_eq!(g, l);
         }
     }
 

@@ -3436,6 +3436,50 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             .ok()
                             .and_then(|v| v.parse().ok()),
                     };
+                    // Checkpoint/resume: SH33_PERP_CHECKPOINT=<path>
+                    // appends "attacker index dtm" per finished root
+                    // (flush+sync each); on restart, finished roots
+                    // are skipped. A torn final line is ignored.
+                    let ckpt_path = std::env::var_os("SH33_PERP_CHECKPOINT");
+                    let mut ckpt_done: std::collections::HashMap<usize, i32> =
+                        std::collections::HashMap::new();
+                    if let Some(p) = &ckpt_path {
+                        if let Ok(text) = std::fs::read_to_string(p) {
+                            for line in text.lines() {
+                                let f: Vec<&str> = line.split_whitespace().collect();
+                                if f.len() == 3 {
+                                    if let (Ok(a), Ok(i), Ok(v)) = (
+                                        f[0].parse::<u8>(),
+                                        f[1].parse::<usize>(),
+                                        f[2].parse::<i32>(),
+                                    ) {
+                                        if a == attacker {
+                                            ckpt_done.insert(i, v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        eprintln!(
+                            "[checkpoint] attacker {attacker} resuming with {} roots done",
+                            ckpt_done.len()
+                        );
+                    }
+                    let mut ckpt_file = ckpt_path.as_ref().map(|p| {
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(p)
+                            .expect("open checkpoint file")
+                    });
+                    let mut ckpt_record = |file: &mut Option<std::fs::File>, i: usize, v: i32| {
+                        if let Some(f) = file {
+                            use std::io::Write;
+                            writeln!(f, "{attacker} {i} {v}").expect("write checkpoint");
+                            f.flush().expect("flush checkpoint");
+                            f.sync_data().expect("sync checkpoint");
+                        }
+                    };
                     if std::env::var_os("SH33_PERP_RETRO").is_some() {
                         let mut roots: Vec<(usize, Vec<u32>)> = Vec::new();
                         for i in 0..solution.keys.len() {
@@ -3443,6 +3487,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             let pos = Position::from_key(solution.keys[i]);
                             let root_attacker = if solution.perpetual[i] == 1 { pos.turn } else { 1 - pos.turn };
                             if root_attacker != attacker { continue; }
+                            if ckpt_done.contains_key(&i) { continue; }
                             let root_idx = pos_index[&solution.keys[i]];
                             let mut state = vec![root_idx];
                             if search.cyclic[root_idx as usize] {
@@ -3457,10 +3502,15 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             .and_then(|v| v.parse().ok())
                             .filter(|&c| c > 0)
                             .unwrap_or(roots.len().max(1));
-                        let mut results = Vec::new();
+                        let mut results: Vec<(usize, i32)> =
+                            ckpt_done.iter().map(|(&i, &v)| (i, v)).collect();
                         for part in roots.chunks(chunk) {
-                            eprintln!("[retrograde] roots {}/{}", results.len(), roots.len());
-                            results.extend(search.retrograde(part));
+                            eprintln!("[retrograde] roots {}/{}", results.len(), roots.len() + ckpt_done.len());
+                            let part_results = search.retrograde(part);
+                            for &(i, v) in &part_results {
+                                ckpt_record(&mut ckpt_file, i, v);
+                            }
+                            results.extend(part_results);
                         }
                         for &(i, v) in &results {
                             assert!(v >= 0 && v < INF, "retrograde: root {i} unresolved {v}");
@@ -3484,6 +3534,10 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             1 - pos.turn
                         };
                         if root_attacker != attacker {
+                            continue;
+                        }
+                        if let Some(&v) = ckpt_done.get(&i) {
+                            results.push((i, v));
                             continue;
                         }
                         if std::env::var_os("SH33_PERP_PER_ROOT").is_some()
@@ -3523,6 +3577,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             "perpetual position {} has no finite DTM",
                             pos.to_sfen()
                         );
+                        ckpt_record(&mut ckpt_file, i, v);
                         results.push((i, v));
                     }
                     eprintln!(

@@ -611,7 +611,7 @@ if (typeof document !== "undefined") {
       if (!res.ok) throw new Error("hardest.json fetch failed");
       const data = await res.json();
       const items = [];
-      for (const size of ["5", "4"]) {
+      for (const size of ["4", "5"]) {
         const ul = $("hardest-list-" + size);
         for (const e of data[size]) {
           const li = document.createElement("li");

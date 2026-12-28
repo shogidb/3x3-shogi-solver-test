@@ -3450,7 +3450,18 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             }
                             roots.push((i, state));
                         }
-                        let results = search.retrograde(&roots);
+                        // Optional root chunking bounds the abstract
+                        // graph held in memory at once.
+                        let chunk: usize = std::env::var("SH33_PERP_ROOT_CHUNK")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .filter(|&c| c > 0)
+                            .unwrap_or(roots.len().max(1));
+                        let mut results = Vec::new();
+                        for part in roots.chunks(chunk) {
+                            eprintln!("[retrograde] roots {}/{}", results.len(), roots.len());
+                            results.extend(search.retrograde(part));
+                        }
                         for &(i, v) in &results {
                             assert!(v >= 0 && v < INF, "retrograde: root {i} unresolved {v}");
                         }

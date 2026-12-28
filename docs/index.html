@@ -39,7 +39,24 @@ The board alone has \(29^9 \approx 1.45 \times 10^{13}\) configurations.</p>
 <p>Position notation is 3x3 SFEN: ranks separated by <code>/</code>,
 sente uppercase, gote lowercase, <code>+</code> for promoted pieces,
 then turn <code>b</code>/<code>w</code>, then hands.
-Example: <code>k2/3/2K b SPsp</code> is a sente win in 27 plies.</p>
+Example: <code>2k/3/K2 b SPsp</code> (the silver+pawn initial position) is a sente win in 27 plies.</p>
+<h2>Sweep results so far</h2>
+<p>Strong solving by material signature (multiset of non-king pieces,
+within real shogi piece caps), canonical positions under the symmetry
+group. The SSPP (silver+pawn) subspace above has max distance to mate
+49 plies; larger signatures go far beyond it.</p>
+<ul>
+<li>4 pieces: <strong>196/196 signatures complete</strong>,
+128,783,909 canonical positions, max DTM 62 plies (SSSP).</li>
+<li>5 pieces: <strong>402/402 signatures complete</strong>,
+2,049,352,625 canonical positions, max DTM 94 plies (SSSPP).</li>
+<li>6 pieces: <strong>in progress</strong> (106/729 signatures,
+1,595,639,279 canonical positions so far), max DTM already
+121 plies (SSNNLP).</li>
+</ul>
+<p>Per-signature results are in the repository
+(<code>results/all-4piece.log</code>, <code>results/all-5piece.log</code>,
+<code>results/all-6piece.log</code>).</p>
 <script>
   MathJax = {
     tex: { inlineMath: [["\\(", "\\)"]] },

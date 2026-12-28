@@ -344,7 +344,7 @@ if (typeof module !== "undefined") {
 
 // ---- UI ----
 if (typeof document !== "undefined") {
-  let current = parseSfen("k2/3/2K b SPsp");
+  let current = parseSfen("2k/3/K2 b SPsp");
   const history = [];
 
   const $ = (id) => document.getElementById(id);
@@ -439,7 +439,7 @@ if (typeof document !== "undefined") {
       }
     };
     $("back").onclick = () => { if (history.length) { current = history.pop(); render(); } };
-    $("reset").onclick = () => { history.push(current); current = parseSfen("k2/3/2K b SPsp"); render(); };
+    $("reset").onclick = () => { history.push(current); current = parseSfen("2k/3/K2 b SPsp"); render(); };
     render();
   });
 }

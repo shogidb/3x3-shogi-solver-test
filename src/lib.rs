@@ -1614,57 +1614,108 @@ impl LeanPack {
 }
 
 /// Open-addressing index over lean packed keys, load factor 16/17.
+/// Slots are bit-packed at the minimum width that holds every index
+/// plus an all-ones empty sentinel (28 bits at 203M positions,
+/// saving ~0.11 GB vs u32 slots — part of fitting RBSNLP in the
+/// VM's 6 GB cgroup).
 struct LeanIndex {
-    slots: Vec<u32>,
+    slots: Vec<u8>,
+    capacity: usize,
+    bits: u32,
+    empty: u32,
 }
 
 impl LeanIndex {
     fn home(&self, p: u64) -> usize {
         let x = p.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let x = (x.rotate_left(23) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
-        ((x as u128 * self.slots.len() as u128) >> 64) as usize
+        ((x as u128 * self.capacity as u128) >> 64) as usize
+    }
+
+    fn slot(&self, at: usize) -> u32 {
+        let bit = at * self.bits as usize;
+        let byte = bit / 8;
+        let shift = bit % 8;
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(&self.slots[byte..byte + 8]);
+        ((u64::from_le_bytes(buf) >> shift) & ((1u64 << self.bits) - 1)) as u32
+    }
+
+    fn set_slot(&mut self, at: usize, value: u32) {
+        let bit = at * self.bits as usize;
+        let byte = bit / 8;
+        let shift = bit % 8;
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(&self.slots[byte..byte + 8]);
+        let mask = ((1u64 << self.bits) - 1) << shift;
+        let word = (u64::from_le_bytes(buf) & !mask) | ((value as u64) << shift);
+        self.slots[byte..byte + 8].copy_from_slice(&word.to_le_bytes());
     }
 
     fn build(packed: &[u64]) -> Self {
-        let capacity = (packed.len() * 17 / 16).max(16);
-        let mut index = LeanIndex { slots: vec![EMPTY_SLOT; capacity] };
+        let n = packed.len();
+        // Width so that indices 0..n and the all-ones sentinel fit.
+        let bits = (32 - (n as u32).leading_zeros()).max(1);
+        assert!(bits <= 32, "lean index overflow: {n} positions");
+        let capacity = (n * 17 / 16).max(16);
+        // 0xff fill = every slot holds the all-ones sentinel; the
+        // +8 pad lets slot()/set_slot() read a full u64 at the end.
+        let mut index = LeanIndex {
+            slots: vec![0xff; (capacity * bits as usize).div_ceil(8) + 8],
+            capacity,
+            bits,
+            empty: (1u64 << bits) as u32 - 1,
+        };
         for (i, &p) in packed.iter().enumerate() {
             let mut slot = index.home(p);
-            while index.slots[slot] != EMPTY_SLOT {
+            while index.slot(slot) != index.empty {
                 slot += 1;
                 if slot == capacity {
                     slot = 0;
                 }
             }
-            index.slots[slot] = i as u32;
+            index.set_slot(slot, i as u32);
         }
         index
     }
 
     fn get(&self, p: u64, packed: &[u64]) -> Option<u32> {
-        let capacity = self.slots.len();
         let mut slot = self.home(p);
         loop {
-            let i = self.slots[slot];
-            if i == EMPTY_SLOT {
+            let i = self.slot(slot);
+            if i == self.empty {
                 return None;
             }
             if packed[i as usize] == p {
                 return Some(i);
             }
             slot += 1;
-            if slot == capacity {
+            if slot == self.capacity {
                 slot = 0;
             }
         }
     }
 }
 
+/// Result of the lean solve, kept in packed form: materialising
+/// u128 keys (16 B/position) alongside the packed array would add
+/// ~3.2 GB at 203M positions and OOM after the solve itself fits.
+struct LeanSolution {
+    material: [u8; 7],
+    pack: LeanPack,
+    /// Packed keys sorted by unpacked (97-bit) key.
+    packed: Vec<u64>,
+    value: Vec<i8>,
+    dtm: Vec<i16>,
+    perpetual: Vec<i8>,
+    edges: usize,
+}
+
 /// Lean solve for oversized signatures: packed u64 keys, high-load
 /// index, two-pass reverse CSR, index dropped before retrograde.
 /// Peak ~27 B/position vs ~35 for the generic path. Results must
 /// agree exactly with `solve_canonical` (tested).
-fn solve_lean(material: [u8; 7], store: KeyStore, threads: usize) -> Solution {
+fn solve_lean_core(material: [u8; 7], store: KeyStore, threads: usize) -> LeanSolution {
     let timing = std::env::var_os("SH33_TIMING").is_some();
     let t0 = std::time::Instant::now();
     let pack = LeanPack::new(material);
@@ -1722,46 +1773,46 @@ fn solve_lean(material: [u8; 7], store: KeyStore, threads: usize) -> Solution {
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     let mut remaining: Vec<u8> = vec![0; n];
     let in_degree: Vec<AtomicU32> = (0..=n).map(|_| AtomicU32::new(0)).collect();
-    let next_chunk = AtomicUsize::new(0);
-    let mut parts: Vec<(usize, Vec<u8>)> = std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        for _ in 0..threads {
-            let tx = tx.clone();
-            let index = &index;
-            let packed = &packed;
-            let pack = &pack;
-            let next_chunk = &next_chunk;
-            let in_degree = &in_degree;
-            scope.spawn(move || {
-                let mut move_buf: Vec<Move> = Vec::with_capacity(32);
-                let mut seen: Vec<u32> = Vec::new();
-                loop {
-                    let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
-                    if chunk_idx >= num_chunks {
-                        break;
-                    }
-                    let start = chunk_idx * chunk;
-                    let end = (start + chunk).min(n);
-                    let mut out_degree = Vec::with_capacity(end - start);
-                    for i in start..end {
-                        successors_lean(packed[i], pack, index, packed, &mut move_buf, &mut seen);
-                        out_degree.push(u8::try_from(seen.len()).expect("out-degree exceeds u8"));
-                        for &j in &seen {
-                            in_degree[j as usize + 1].fetch_add(1, Ordering::Relaxed);
+    // Threads write out-degrees directly into disjoint slices of
+    // `remaining` (no per-chunk parts duplicating it: that copy is
+    // ~0.2 GB at 203M positions).
+    {
+        let mut slices: Vec<(usize, &mut [u8])> = Vec::with_capacity(num_chunks);
+        let mut rest: &mut [u8] = &mut remaining;
+        let mut start = 0usize;
+        while start < n {
+            let len = chunk.min(n - start);
+            let (head, tail) = rest.split_at_mut(len);
+            slices.push((start, head));
+            rest = tail;
+            start += len;
+        }
+        let queue = std::sync::Mutex::new(slices);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let index = &index;
+                let packed = &packed;
+                let pack = &pack;
+                let queue = &queue;
+                let in_degree = &in_degree;
+                scope.spawn(move || {
+                    let mut move_buf: Vec<Move> = Vec::with_capacity(32);
+                    let mut seen: Vec<u32> = Vec::new();
+                    loop {
+                        let item = queue.lock().unwrap().pop();
+                        let Some((start, slice)) = item else { break };
+                        for (off, cell) in slice.iter_mut().enumerate() {
+                            let i = start + off;
+                            successors_lean(packed[i], pack, index, packed, &mut move_buf, &mut seen);
+                            *cell = u8::try_from(seen.len()).expect("out-degree exceeds u8");
+                            for &j in &seen {
+                                in_degree[j as usize + 1].fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
-                    tx.send((chunk_idx, out_degree)).unwrap();
-                }
-            });
-        }
-        drop(tx);
-        rx.into_iter().collect()
-    });
-    parts.sort_unstable_by_key(|part| part.0);
-    let mut base = 0usize;
-    for (_, part_degree) in parts {
-        remaining[base..base + part_degree.len()].copy_from_slice(&part_degree);
-        base += part_degree.len();
+                });
+            }
+        });
     }
     // Reinterpret in_degree as reverse_offsets in place (same
     // layout); a second offsets array would add ~0.8 GB transient.
@@ -1939,21 +1990,147 @@ fn solve_lean(material: [u8; 7], store: KeyStore, threads: usize) -> Solution {
         permute(&mut dtm, &order);
         permute(&mut perpetual, &order);
     }
-    let mut keys = Vec::with_capacity(n);
-    for &p in &packed {
-        keys.push(pack.unpack(p));
-    }
-    drop(packed);
-    Solution {
+    LeanSolution {
         material,
-        keys,
-        index: std::sync::OnceLock::new(),
+        pack,
+        packed,
         value,
         dtm,
         perpetual,
         edges: total_edges,
+    }
+}
+
+fn solve_lean(material: [u8; 7], store: KeyStore, threads: usize) -> Solution {
+    let lean = solve_lean_core(material, store, threads);
+    let keys: Vec<u128> = lean.packed.iter().map(|&p| lean.pack.unpack(p)).collect();
+    Solution {
+        material: lean.material,
+        keys,
+        index: std::sync::OnceLock::new(),
+        value: lean.value,
+        dtm: lean.dtm,
+        perpetual: lean.perpetual,
+        edges: lean.edges,
         canonical: true,
     }
+}
+
+/// Summary counts of a solve, for reporting without keeping the
+/// whole solution in memory.
+pub struct SolveReport {
+    pub positions: usize,
+    pub edges: usize,
+    pub win: usize,
+    pub loss: usize,
+    pub draw: usize,
+    pub pwin: usize,
+    pub ploss: usize,
+    pub max_dtm: i32,
+}
+
+/// Solve a signature and stream its compact (v3) tablebase to
+/// `path`. Oversized signatures stay in packed form throughout:
+/// keys are unpacked one at a time while encoding, so neither the
+/// u128 key array nor an in-memory copy of the file is built.
+pub fn build_compact(material: [u8; 7], path: &std::path::Path) -> std::io::Result<SolveReport> {
+    build_compact_impl(material, path, std::env::var_os("SH33_LEAN").is_some())
+}
+
+fn build_compact_impl(
+    material: [u8; 7],
+    path: &std::path::Path,
+    force_lean: bool,
+) -> std::io::Result<SolveReport> {
+    use std::io::Write;
+    let threads = std::env::var("SH33_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&t| t > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map(|t| t.get()).unwrap_or(1)
+        });
+    let timing = std::env::var_os("SH33_TIMING").is_some();
+    let t0 = std::time::Instant::now();
+    let store = enumerate_canonical_store(material, threads);
+    if timing {
+        eprintln!("[timing] enumerate {} positions: {:.3}s", store.len(), t0.elapsed().as_secs_f64());
+    }
+    if store.len() <= 155_000_000 && !force_lean {
+        let solution = solve_from_store(material, true, store, threads);
+        solution.save_compact(path)?;
+        let (win, loss, draw) = solution.counts();
+        let (pwin, ploss, _) = solution.perpetual_counts();
+        return Ok(SolveReport {
+            positions: solution.len(),
+            edges: solution.edges,
+            win,
+            loss,
+            draw: draw - pwin - ploss,
+            pwin,
+            ploss,
+            max_dtm: solution.max_dtm(),
+        });
+    }
+    let lean = solve_lean_core(material, store, threads);
+    let n = lean.packed.len();
+    let mut out = std::io::BufWriter::with_capacity(1 << 23, std::fs::File::create(path)?);
+    out.write_all(b"SH33C003")?;
+    out.write_all(&lean.material)?;
+    out.write_all(&[0])?;
+    out.write_all(&(n as u64).to_le_bytes())?;
+    fn write_varint(out: &mut impl Write, mut v: u128) -> std::io::Result<()> {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                return out.write_all(&[b]);
+            }
+            out.write_all(&[b | 0x80])?;
+        }
+    }
+    let mut prev = 0u128;
+    for &p in &lean.packed {
+        let key = lean.pack.unpack(p);
+        write_varint(&mut out, key - prev)?;
+        prev = key;
+    }
+    for i in 0..n {
+        let code: u128 = match lean.value[i] {
+            0 => match lean.perpetual[i] {
+                1 => 1,
+                -1 => 2,
+                _ => 0,
+            },
+            _ => lean.dtm[i] as u128 + 3,
+        };
+        write_varint(&mut out, code)?;
+    }
+    out.flush()?;
+    let (mut win, mut loss, mut draw, mut pwin, mut ploss, mut max_dtm) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0i16);
+    for i in 0..n {
+        match lean.value[i] {
+            1 => win += 1,
+            -1 => loss += 1,
+            _ => match lean.perpetual[i] {
+                1 => pwin += 1,
+                -1 => ploss += 1,
+                _ => draw += 1,
+            },
+        }
+        max_dtm = max_dtm.max(lean.dtm[i]);
+    }
+    Ok(SolveReport {
+        positions: n,
+        edges: lean.edges,
+        win,
+        loss,
+        draw,
+        pwin,
+        ploss,
+        max_dtm: max_dtm as i32,
+    })
 }
 
 /// Solve with optional symmetry-group canonicalisation. With
@@ -1992,6 +2169,17 @@ pub fn solve_canonical(material: [u8; 7], canonical: bool) -> Solution {
     if timing {
         eprintln!("[timing] enumerate {} positions: {:.3}s", store.len(), t0.elapsed().as_secs_f64());
     }
+    solve_from_store(material, canonical, store, threads)
+}
+
+fn solve_from_store(
+    material: [u8; 7],
+    canonical: bool,
+    store: KeyStore,
+    threads: usize,
+) -> Solution {
+    let timing = std::env::var_os("SH33_TIMING").is_some();
+    let t0 = std::time::Instant::now();
     let n = store.len();
     // Oversized signatures (or SH33_LEAN=1) take the lean packed-key
     // path, whose peak is ~27 B/position instead of ~35.
@@ -4756,6 +4944,27 @@ mod tests {
             assert_eq!(tuples(&generic), tuples(&lean));
             assert!(lean.keys.windows(2).all(|w| w[0] <= w[1]));
         }
+    }
+
+    #[test]
+    fn lean_build_compact_matches_generic_file() {
+        // The streaming lean save must produce a byte-identical
+        // tablebase to the generic solve + save_compact.
+        let material = material_from_str("BGSP").unwrap();
+        let dir = std::env::temp_dir();
+        let lean_path = dir.join("sh33-lean-build-compact-test.tb");
+        let generic_path = dir.join("sh33-generic-build-compact-test.tb");
+        let report = build_compact_impl(material, &lean_path, true).unwrap();
+        let generic = solve_canonical(material, true);
+        generic.save_compact(&generic_path).unwrap();
+        assert_eq!(report.positions, generic.len());
+        assert_eq!(report.edges, generic.edges);
+        assert_eq!(
+            std::fs::read(&lean_path).unwrap(),
+            std::fs::read(&generic_path).unwrap()
+        );
+        let _ = std::fs::remove_file(&lean_path);
+        let _ = std::fs::remove_file(&generic_path);
     }
 
     #[test]

@@ -106,10 +106,21 @@ fn main() {
         Some("build-compact") => {
             let material = material_from_str(args.get(2).expect("material")).expect("material");
             let path = args.get(3).expect("compact path");
-            let solution = report(material);
-            solution
-                .save_compact(std::path::Path::new(path))
-                .expect("save compact");
+            let start = Instant::now();
+            let r = build_compact(material, std::path::Path::new(path)).expect("build compact");
+            println!(
+                "material {:<6} positions {:>9} edges {:>10} win {:>9} loss {:>9} draw {:>9} pwin {:>7} ploss {:>7} max_dtm {:>3} time {:.3}s",
+                material_to_str(material),
+                r.positions,
+                r.edges,
+                r.win,
+                r.loss,
+                r.draw,
+                r.pwin,
+                r.ploss,
+                r.max_dtm,
+                start.elapsed().as_secs_f64()
+            );
             println!("saved {path}");
         }
         Some("upgrade-tb") => {

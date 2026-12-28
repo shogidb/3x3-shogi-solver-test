@@ -727,3 +727,4 @@ material RBBGSL peak_rss_mb 3422.5
 material RRBSLP peak_rss_mb 4940.6
 material RRBSNL peak_rss_mb 3834.2
 material RRBBNP peak_rss_mb 1902.1
+material RBGSLP peak_rss 5665.1MB

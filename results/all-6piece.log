@@ -727,3 +727,4 @@ material RBBGSL positions  89953635 edges  215291984 win  29665574 loss  6023061
 material RRBSLP positions 133196478 edges  300020008 win  43591236 loss  89402991 draw     34509 pwin  108903 ploss   58839 max_dtm  66 time 125.514s
 material RRBSNL positions 104936820 edges  227748445 win  32897073 loss  71900011 draw     21786 pwin   75757 ploss   42193 max_dtm  52 time 90.591s
 material RRBBNP positions  52598309 edges  110536460 win  16163208 loss  36371956 draw     10110 pwin   33136 ploss   19899 max_dtm  52 time 43.264s
+material RBGSLP positions 161832560 edges  398409826 win  56597536 loss 105037439 draw     23470 pwin  112473 ploss   61642 max_dtm  69 time 252.908s

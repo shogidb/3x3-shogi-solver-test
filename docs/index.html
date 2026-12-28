@@ -16,6 +16,7 @@
   #moves button { padding: 0.4rem 0.6rem; cursor: pointer; }
   #moves button.optimal { outline: 3px solid #2a7; font-weight: bold; }
   input#sfen { width: 22rem; font-family: monospace; }
+  #hardest-list-4, #hardest-list-5 { columns: 2; font-size: 0.9rem; }
 </style>
 </head>
 <body>
@@ -73,6 +74,16 @@ The silver+pawn initial position
 sente uppercase, gote lowercase, <code>+</code> for promoted pieces,
 then turn <code>b</code>/<code>w</code>, then hands.
 Example: <code>2k/3/K2 b SPsp</code> (the silver+pawn initial position) is a sente win in 27 plies.</p>
+<h2>Hardest position of every signature</h2>
+<p>Each material signature is a different game; for all 598 solved
+signatures (196 four-piece + 402 five-piece), the sente-to-move
+position with the longest forced win, sorted by distance to mate.
+Filter by signature (e.g. <code>RB</code> or <code>SSSPP</code>):</p>
+<p><input id="hardest-filter" aria-label="Filter signatures" placeholder="filter signatures"></p>
+<details id="hardest-5"><summary>5-piece signatures (402)</summary>
+<ul id="hardest-list-5"></ul></details>
+<details id="hardest-4"><summary>4-piece signatures (196)</summary>
+<ul id="hardest-list-4"></ul></details>
 <h2>Sweep results so far</h2>
 <p>Strong solving by material signature (multiset of non-king pieces,
 within real shogi piece caps), canonical positions under the symmetry

@@ -526,7 +526,45 @@ if (typeof document !== "undefined") {
     renderNow();
   }
 
+
+  async function renderHardest() {
+    try {
+      const res = await fetch("hardest.json");
+      if (!res.ok) throw new Error("hardest.json fetch failed");
+      const data = await res.json();
+      const items = [];
+      for (const size of ["5", "4"]) {
+        const ul = $("hardest-list-" + size);
+        for (const [sig, sfen, dtm, maxDtm] of data[size]) {
+          const li = document.createElement("li");
+          const a = document.createElement("a");
+          a.href = "#" + encodeURIComponent(sfen);
+          a.textContent = sig;
+          li.appendChild(a);
+          li.appendChild(document.createTextNode(
+            ` ${dtm} plies` + (maxDtm !== dtm ? ` (max DTM ${maxDtm})` : "") + ": "));
+          const code = document.createElement("code");
+          code.textContent = sfen;
+          li.appendChild(code);
+          li.dataset.sig = sig;
+          ul.appendChild(li);
+          items.push(li);
+        }
+      }
+      $("hardest-filter").addEventListener("input", (e) => {
+        const q = e.target.value.trim().toUpperCase();
+        for (const li of items)
+          li.style.display = !q || li.dataset.sig.includes(q) ? "" : "none";
+        if (q) { $("hardest-5").open = true; $("hardest-4").open = true; }
+      });
+    } catch (e) {
+      $("hardest-5").querySelector("summary").textContent =
+        "hardest list failed to load: " + e.message;
+    }
+  }
+
   window.addEventListener("DOMContentLoaded", async () => {
+    renderHardest();
     if (location.hash.length > 1) {
       try { current = parseSfen(decodeURIComponent(location.hash.slice(1))); } catch { /* keep default */ }
     }

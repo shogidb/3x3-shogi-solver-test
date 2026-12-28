@@ -29,7 +29,7 @@ jobs:
           # fetched from the Pages origin (no CORS headers on the final
           # redirect target), so the site bundles them same-origin.
           mkdir -p _site/tb4 _site/tb5
-          for f in index.html app.js fzstd.js; do
+          for f in index.html app.js fzstd.js hardest.json; do
             curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/main/docs/$f" -o "_site/$f"
           done
           gh release download tb-4piece --repo "${{ github.repository }}" --dir _site/tb4 --pattern '*.tb.zst'

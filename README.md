@@ -82,7 +82,16 @@ Standard shogi rules on a 3×3 board:
   move, leaving 4,091 genuine draws. Mutual continuous check (both players
   checking forever) is assumed not to occur, without proof; any such
   position would be classified as a draw. `adjudicate_repetition` also
-  adjudicates an actual game history.
+  adjudicates an actual game history. Positions won this way still
+  have an exact distance to the end of the game (plies to mate, to
+  the defender having no legal move, or to the winning repetition,
+  attacker minimising and defender maximising): it is computed by
+  memoised search over the history game (`perpetual_dtm`), which is
+  finite because each position occurs at most three times before
+  the game ends or the completing move is illegal. The conclusion
+  for such a position is simply "wins in N plies"; illegality is a
+  property of a move in a game history, shown in the UI when that
+  moment arrives.
 
 Background: 9-masu shogi (Aono Teruichi) uses a 3×3 board, three chosen
 pieces per side, 40 initial patterns, promotion on the enemy home rank,
@@ -155,12 +164,13 @@ cargo test --release
   ~11 + offsets 4, value/DTM/perpetual/remaining ~5, frontier queue);
   the largest five-piece signature solved so far (19.5M positions)
   peaked at 1.55 GB with the previous, heavier layout.
-- Tablebase format v3 (`SH33C003`), for per-signature xz-compressed
+- Tablebase format v4 (`SH33C004`; v3 `SH33C003` had separate
+  perpetual win/loss codes), for per-signature zstd-compressed
   GitHub Releases assets and the Pages UI: 24-byte header (magic,
   material, count), then sorted canonical keys delta-encoded as
   LEB128 varints, then one varint outcome code per position
-  (0 draw, 1 perpetual win, 2 perpetual loss, ≥3: DTM = code − 3,
-  odd = win, even = loss — exact for any DTM). Sorted-key deltas are
+  (0 draw, ≥3: DTM = code − 3, odd = win, even = loss — exact for
+  any DTM, including wins by forced continuous-check repetition). Sorted-key deltas are
   tiny, so `sspp.tb` is 1.51 MB raw / 199 KB xz = 0.38 B/position
   (old fixed-record format: 6.35 MB / 339 KB xz). Keys are explicit,
   so lookup is a binary search with no enumeration-order reproduction.

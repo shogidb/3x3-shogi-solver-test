@@ -1970,6 +1970,28 @@ impl Solution {
     /// format. Decoding needs no enumeration order reproduction:
     /// keys are explicit, so lookup is a binary search.
     pub fn save_compact(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.save_compact_impl(path, None)
+    }
+
+    /// Compact format v4 (`SH33C004`): like v3, but perpetual
+    /// win/loss positions carry their exact DTM (see
+    /// `perpetual_dtm`) encoded as code = DTM + 3, exactly like
+    /// mate wins/losses; codes 1 and 2 are unused. The conclusion
+    /// is simply "wins in N plies"; continuous-check illegality is
+    /// a property of a move in a game history, not of a position.
+    pub fn save_compact_v4(
+        &self,
+        path: &std::path::Path,
+        perpetual_dtm: &[i16],
+    ) -> std::io::Result<()> {
+        self.save_compact_impl(path, Some(perpetual_dtm))
+    }
+
+    fn save_compact_impl(
+        &self,
+        path: &std::path::Path,
+        perpetual_dtm: Option<&[i16]>,
+    ) -> std::io::Result<()> {
         use std::io::Write;
         fn write_varint(buf: &mut Vec<u8>, mut v: u128) {
             loop {
@@ -2098,8 +2120,16 @@ impl Solution {
                 prev = self.keys[i];
                 let code: u128 = match self.value[i] {
                     0 => match self.perpetual[i] {
-                        1 => 1,
-                        -1 => 2,
+                        1 | -1 => match perpetual_dtm {
+                            Some(dtm) => dtm[i] as u128 + 3,
+                            None => {
+                                if self.perpetual[i] == 1 {
+                                    1
+                                } else {
+                                    2
+                                }
+                            }
+                        },
                         _ => 0,
                     },
                     // code = dtm + 3 (dtm 0 loss must not collide with
@@ -2118,7 +2148,7 @@ impl Solution {
         let mut buf = Vec::with_capacity(
             24 + keys_lo.len() + keys_hi.len() + codes_lo.len() + codes_hi.len(),
         );
-        buf.extend_from_slice(b"SH33C003");
+        buf.extend_from_slice(if perpetual_dtm.is_some() { b"SH33C004" } else { b"SH33C003" });
         buf.extend_from_slice(&self.material);
         buf.push(0);
         buf.extend_from_slice(&(self.keys.len() as u64).to_le_bytes());
@@ -2135,7 +2165,7 @@ impl Solution {
     pub fn load(path: &std::path::Path) -> std::io::Result<Solution> {
         let buf = std::fs::read(path)?;
         let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad tablebase");
-        if buf.len() < 24 || &buf[..8] != b"SH33C003" {
+        if buf.len() < 24 || (&buf[..8] != b"SH33C003" && &buf[..8] != b"SH33C004") {
             return Err(bad());
         }
         let mut material = [0u8; 7];
@@ -2442,6 +2472,340 @@ fn classify_perpetual(keys: &KeyStore, index: &KeyIndex, value: &[i8], canonical
         };
     }
     result
+}
+
+
+/// Exact plies-to-the-end (DTM) for perpetual win/loss positions,
+/// under the illegal-move model of continuous-check repetition:
+/// a move completing a fourfold repetition in which the mover's
+/// moves in the cycle were all checks is illegal and cannot be
+/// played; a move completing a repetition in which the opponent's
+/// moves were all checks wins at once (the opponent loses by
+/// continuous check); any other fourfold repetition is a draw.
+/// The attacker (perpetual winner) minimises plies to mate, to the
+/// defender having no legal move, or to such a winning repetition;
+/// the defender maximises them (and would take a draw if offered,
+/// which the parity classification says cannot happen).
+///
+/// Computed by memoised search over the history game (state = the
+/// sequence of positions and check flags), with mate win/loss and
+/// genuine-draw positions as terminals from the retrograde/parity
+/// solution. The history game is finite (each position occurs at
+/// most three times before the game ends or the move is illegal),
+/// so this is exact, not a bound. Returns one entry per stored
+/// key: DTM in plies for perpetual positions, -1 otherwise. DTM
+/// parity matches mate DTM (odd = side to move wins), because the
+/// attacker wins on their own move or by the defender having no
+/// legal move after it.
+///
+/// Memory: history states are sequences of u32 residual-position
+/// indices (check flag in bit 31) interned in an arena with an
+/// open-addressing memo table, one attacker at a time; the naive
+/// Vec<u128> memo OOMs on the largest 5-piece signatures.
+pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
+    const INF: i32 = 1_000_000_000;
+
+    // Full (non-canonical) residual positions, as in
+    // classify_perpetual: the history game is about absolute
+    // players, which colour-swap canonicalisation would confuse.
+    let mut positions: Vec<Position> = Vec::new();
+    let mut pos_index: std::collections::HashMap<u128, u32> = std::collections::HashMap::new();
+    for i in 0..solution.keys.len() {
+        if solution.value[i] != 0 {
+            continue;
+        }
+        let p = Position::from_key(solution.keys[i]);
+        let orbit = if solution.canonical {
+            vec![p, mirror(&p), rotate_swap(&p), flip_swap(&p)]
+        } else {
+            vec![p]
+        };
+        for q in orbit {
+            let qk = q.key();
+            if !pos_index.contains_key(&qk) {
+                pos_index.insert(qk, positions.len() as u32);
+                positions.push(q);
+            }
+        }
+    }
+    let index = KeyIndex::build_with(solution.keys.len(), |i| solution.keys[i]);
+
+    // Arena memo: keys are u32 slices in `arena`.
+    struct Memo {
+        table: Vec<u32>, // state id + 1, 0 = empty
+        arena: Vec<u32>,
+        offsets: Vec<u32>,
+        lens: Vec<u16>,
+        values: Vec<i32>,
+    }
+    impl Memo {
+        fn new() -> Self {
+            Memo {
+                table: vec![0; 1 << 16],
+                arena: Vec::new(),
+                offsets: Vec::new(),
+                lens: Vec::new(),
+                values: Vec::new(),
+            }
+        }
+        fn hash(key: &[u32]) -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (key.len() as u64);
+            for &x in key {
+                h = (h ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3);
+                h ^= h >> 29;
+            }
+            h
+        }
+        fn key_of(&self, id: usize) -> &[u32] {
+            let off = self.offsets[id] as usize;
+            &self.arena[off..off + self.lens[id] as usize]
+        }
+        fn get(&self, key: &[u32]) -> Option<i32> {
+            let mask = self.table.len() - 1;
+            let mut slot = (Self::hash(key) as usize) & mask;
+            loop {
+                let entry = self.table[slot];
+                if entry == 0 {
+                    return None;
+                }
+                let id = (entry - 1) as usize;
+                if self.key_of(id) == key {
+                    return Some(self.values[id]);
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        fn insert(&mut self, key: &[u32], value: i32) {
+            if (self.values.len() + 1) * 2 > self.table.len() {
+                let mut new_table = vec![0u32; self.table.len() * 2];
+                let mask = new_table.len() - 1;
+                for id in 0..self.values.len() {
+                    let mut slot = (Self::hash(self.key_of(id)) as usize) & mask;
+                    while new_table[slot] != 0 {
+                        slot = (slot + 1) & mask;
+                    }
+                    new_table[slot] = id as u32 + 1;
+                }
+                self.table = new_table;
+            }
+            let id = self.values.len();
+            self.offsets.push(self.arena.len() as u32);
+            self.lens.push(key.len() as u16);
+            self.arena.extend_from_slice(key);
+            self.values.push(value);
+            let mask = self.table.len() - 1;
+            let mut slot = (Self::hash(key) as usize) & mask;
+            while self.table[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.table[slot] = id as u32 + 1;
+            if id % 5_000_000 == 4_999_999 {
+                eprintln!("[perpetual-dtm] {} states", id + 1);
+            }
+        }
+    }
+
+    struct Search<'a> {
+        solution: &'a Solution,
+        index: &'a KeyIndex,
+        positions: &'a [Position],
+        pos_index: &'a std::collections::HashMap<u128, u32>,
+        attacker: u8,
+        memo: Memo,
+    }
+    impl Search<'_> {
+        /// (value, dtm, perpetual) of a full position, via canonical key.
+        fn classify(&self, pos: &Position) -> (i8, i16, i8) {
+            let key = if self.solution.canonical {
+                canonical_key(pos)
+            } else {
+                pos.key()
+            };
+            let idx = self
+                .index
+                .get(key, |i| self.solution.keys[i as usize])
+                .expect("position in solved space") as usize;
+            (
+                self.solution.value[idx],
+                self.solution.dtm[idx],
+                self.solution.perpetual[idx],
+            )
+        }
+        /// Plies until the attacker wins from the last position of
+        /// `history` (residual indices, check flag of the move from
+        /// each entry in bit 31), or INF if the defender can avoid
+        /// losing.
+        fn solve(&mut self, history: &mut Vec<u32>) -> i32 {
+            if let Some(v) = self.memo.get(history) {
+                return v;
+            }
+            let pos = self.positions[(*history.last().unwrap() & 0x7fff_ffff) as usize];
+            let mover = pos.turn;
+            let mut best = if mover == self.attacker { INF } else { -INF };
+            let mut any_legal = false;
+            for mv in legal_moves(&pos) {
+                let next = apply(&pos, mv);
+                let gives_check = in_check(&next, next.turn);
+                let (value, dtm, perpetual) = self.classify(&next);
+                let move_value = if value != 0 {
+                    // Mate terminal: next side to move wins/loses.
+                    let winner = if value == 1 { next.turn } else { 1 - next.turn };
+                    if winner == self.attacker {
+                        dtm as i32 + 1
+                    } else {
+                        INF
+                    }
+                } else if perpetual == 0 {
+                    INF // genuine draw: defender escape
+                } else {
+                    let region_winner = if perpetual == 1 {
+                        next.turn
+                    } else {
+                        1 - next.turn
+                    };
+                    if region_winner != self.attacker {
+                        INF // opponent's perpetual region
+                    } else {
+                        let next_idx = self.pos_index[&next.key()];
+                        // Fourfold repetition?
+                        let mut occ: Vec<usize> = Vec::new();
+                        for (i, &e) in history.iter().enumerate() {
+                            if e & 0x7fff_ffff == next_idx {
+                                occ.push(i);
+                            }
+                        }
+                        if occ.len() >= 3 {
+                            let start = occ[occ.len() - 3];
+                            let mut mover_all_checks = gives_check;
+                            let mut opp_all_checks = true;
+                            let mut opp_moves = 0;
+                            for i in start..history.len() - 1 {
+                                let turn_i =
+                                    self.positions[(history[i] & 0x7fff_ffff) as usize].turn;
+                                let gave_check = history[i] >> 31 == 1;
+                                if turn_i == mover {
+                                    if !gave_check {
+                                        mover_all_checks = false;
+                                    }
+                                } else {
+                                    opp_moves += 1;
+                                    if !gave_check {
+                                        opp_all_checks = false;
+                                    }
+                                }
+                            }
+                            if mover_all_checks {
+                                continue; // illegal: continuous-check repetition
+                            }
+                            if opp_all_checks && opp_moves > 0 {
+                                // Opponent loses by continuous check.
+                                if mover == self.attacker {
+                                    1
+                                } else {
+                                    INF
+                                }
+                            } else {
+                                INF // ordinary repetition: draw
+                            }
+                        } else {
+                            let last = history.len() - 1;
+                            if gives_check {
+                                history[last] |= 1 << 31;
+                            }
+                            history.push(next_idx);
+                            let v = self.solve(history);
+                            history.pop();
+                            history[last] &= 0x7fff_ffff;
+                            if v >= INF {
+                                INF
+                            } else {
+                                v + 1
+                            }
+                        }
+                    }
+                };
+                any_legal = true;
+                if mover == self.attacker {
+                    best = best.min(move_value);
+                    if best == 1 {
+                        break;
+                    }
+                } else {
+                    best = best.max(move_value);
+                    if best >= INF {
+                        break;
+                    }
+                }
+            }
+            let result = if !any_legal {
+                if mover == self.attacker {
+                    INF
+                } else {
+                    0
+                }
+            } else {
+                best
+            };
+            let key = history.clone();
+            self.memo.insert(&key, result);
+            result
+        }
+    }
+
+    let mut out = vec![-1i16; solution.keys.len()];
+    for attacker in [SENTE, GOTE] {
+        // Large-stack thread: history depth can be long.
+        let results: Vec<(usize, i32)> = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(1 << 29)
+                .spawn_scoped(scope, || {
+                    let mut search = Search {
+                        solution,
+                        index: &index,
+                        positions: &positions,
+                        pos_index: &pos_index,
+                        attacker,
+                        memo: Memo::new(),
+                    };
+                    let mut results = Vec::new();
+                    for i in 0..solution.keys.len() {
+                        if solution.perpetual[i] == 0 {
+                            continue;
+                        }
+                        let pos = Position::from_key(solution.keys[i]);
+                        let root_attacker = if solution.perpetual[i] == 1 {
+                            pos.turn
+                        } else {
+                            1 - pos.turn
+                        };
+                        if root_attacker != attacker {
+                            continue;
+                        }
+                        let mut history = vec![pos_index[&solution.keys[i]]];
+                        let v = search.solve(&mut history);
+                        assert!(
+                            v < INF,
+                            "perpetual position {} has no finite DTM",
+                            pos.to_sfen()
+                        );
+                        results.push((i, v));
+                    }
+                    eprintln!(
+                        "[perpetual-dtm] attacker {attacker} states {} arena {}",
+                        search.memo.values.len(),
+                        search.memo.arena.len()
+                    );
+                    results
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        for (i, v) in results {
+            out[i] = v as i16;
+        }
+    }
+    out
 }
 
 /// All material signatures with `total` non-king pieces within the
@@ -3324,6 +3688,31 @@ mod tests {
         let p = pos("1K1/2+S/1k1 b s2p");
         assert_eq!(solution.lookup(&p), Some(Outcome::PerpetualLoss));
         assert!(!solution.best_moves(&p).is_empty());
+    }
+
+    #[test]
+    fn perpetual_dtm_exact() {
+        // Exact plies-to-the-end for perpetual positions under the
+        // illegal-move model, by history-game search. Cross-checked
+        // against an independent JavaScript implementation over the
+        // distributed tablebases (GGGG max 35, SSPP max 59, BGSP
+        // example s1K/3/1Pk b Gb = 67).
+        for (name, expected_max) in [("GGGG", 35), ("SSPP", 59)] {
+            let solution = solve(material_from_str(name).unwrap());
+            let dtm = perpetual_dtm(&solution);
+            let mut max_dtm = -1;
+            for i in 0..solution.len() {
+                if solution.perpetual[i] != 0 {
+                    assert!(dtm[i] > 0, "{name}: perpetual position without DTM");
+                    // Parity matches mate DTM: odd = side to move wins.
+                    assert_eq!(dtm[i] % 2 == 1, solution.perpetual[i] == 1, "{name}");
+                    max_dtm = max_dtm.max(dtm[i] as i32);
+                } else {
+                    assert_eq!(dtm[i], -1, "{name}");
+                }
+            }
+            assert_eq!(max_dtm, expected_max, "{name}");
+        }
     }
 
     /// Independent legal-move generator for cross-checking: enumerates

@@ -112,6 +112,27 @@ fn main() {
                 .expect("save compact");
             println!("saved {path}");
         }
+        Some("upgrade-tb") => {
+            // v3 -> v4: compute exact DTM for perpetual positions
+            // (history game, illegal continuous-check repetition)
+            // and encode it like mate DTM.
+            let solution =
+                Solution::load(std::path::Path::new(args.get(2).expect("input tb")))
+                    .expect("load tablebase");
+            let out = args.get(3).expect("output tb");
+            let start = Instant::now();
+            let dtm = perpetual_dtm(&solution);
+            let (pwin, ploss, _) = solution.perpetual_counts();
+            let max_perp = dtm.iter().max().copied().unwrap_or(-1);
+            solution
+                .save_compact_v4(std::path::Path::new(out), &dtm)
+                .expect("save v4");
+            println!(
+                "upgraded {} pwin {pwin} ploss {ploss} max_perpetual_dtm {max_perp} time {:.3}s",
+                material_to_str(solution.material),
+                start.elapsed().as_secs_f64()
+            );
+        }
         Some("probe") => {
             let solution =
                 Solution::load(std::path::Path::new(args.get(2).expect("tablebase path")))

@@ -15,6 +15,7 @@
   #moves { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 1rem 0; }
   #moves button { padding: 0.4rem 0.6rem; cursor: pointer; }
   #moves button.optimal { outline: 3px solid #2a7; font-weight: bold; }
+  #moves button.illegal { color: #999; text-decoration: line-through; cursor: not-allowed; }
   input#sfen { width: 22rem; font-family: monospace; }
   #hardest-list-4, #hardest-list-5 { columns: 2; font-size: 0.9rem; }
 </style>
@@ -24,9 +25,11 @@
 <p>Exact results by retrograde analysis for every position (board plus
 hands) of every 4-piece and 5-piece material signature
 (196 + 402 signatures): outcome,
-distance to mate \(d\) in plies, and optimal moves, including
-wins/losses where the loser cannot avoid mate or illegal continuous-check repetition. Click a
-legal move to go to the resulting position. Optimal moves are outlined
+distance to the end of the game \(d\) in plies, and optimal moves.
+Continuous-check repetition is an illegal move: if a move would
+complete it given the play history, it is shown as illegal and cannot
+be played. Click a legal move to go to the resulting position.
+Optimal moves are outlined
 in green. Enter any position with 4 or 5 non-king pieces; its tablebase
 (zstd-compressed, a few MB) is loaded on demand per signature.
 Tablebases are also distributed via GitHub Releases

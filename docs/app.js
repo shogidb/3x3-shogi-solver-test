@@ -419,14 +419,56 @@ function lookup(pos) {
   return { outcome: dtm % 2 === 1 ? "win" : "loss", dtm };
 }
 
+// Repetition adjudication for a candidate move, given the actual
+// play history in this session. `positions` is the history of
+// positions including the current one (last); `next` is the
+// position the candidate move would reach. Returns:
+//   null       - not a fourfold repetition
+//   "illegal"  - completes fourfold repetition with the mover's
+//                moves in the cycle all checks: continuous-check
+//                repetition (連続王手の千日手) is an illegal move
+//   "win"      - completes fourfold repetition with the opponent's
+//                moves in the cycle all checks: opponent loses by
+//                continuous check, mover wins
+//   "draw"     - ordinary fourfold repetition (sennichite)
+function repetitionKind(positions, next) {
+  const nextSfen = toSfen(next);
+  const occ = [];
+  positions.forEach((pos, i) => { if (toSfen(pos) === nextSfen) occ.push(i); });
+  if (occ.length < 3) return null;
+  const start = occ[occ.length - 3];
+  const mover = positions[positions.length - 1].turn;
+  // Move i (positions[i] -> positions[i+1]) gave check iff the side
+  // to move in positions[i+1] is in check there.
+  let moverAllChecks = inCheck(next, next.turn);
+  let oppAllChecks = true;
+  let oppMoves = 0;
+  for (let i = start; i < positions.length - 1; i++) {
+    const gaveCheck = inCheck(positions[i + 1], positions[i + 1].turn);
+    if (positions[i].turn === mover) {
+      if (!gaveCheck) moverAllChecks = false;
+    } else {
+      oppMoves++;
+      if (!gaveCheck) oppAllChecks = false;
+    }
+  }
+  if (moverAllChecks) return "illegal";
+  if (oppAllChecks && oppMoves > 0) return "win";
+  return "draw";
+}
+
 if (typeof module !== "undefined") {
-  module.exports = { parseSfen, toSfen, legalMoves, apply, moveToUsi, canonicalKey, inCheck, decodeTable, lookup, signatureOf, AVAILABLE, SIG4, SIG5, tableUrl };
+  module.exports = { parseSfen, toSfen, legalMoves, apply, moveToUsi, canonicalKey, inCheck, decodeTable, lookup, signatureOf, AVAILABLE, SIG4, SIG5, tableUrl, repetitionKind };
 }
 
 // ---- UI ----
 if (typeof document !== "undefined") {
   let current = parseSfen("2k/3/K2 b SPsp");
+  // Play history in this session (for repetition adjudication):
+  // stack of {pos, gameResult}; gameResult is set when the game
+  // ended by repetition on reaching `current`.
   const history = [];
+  let gameResult = null; // null | {winner: SENTE|GOTE} | {draw: true}
 
   const $ = (id) => document.getElementById(id);
 
@@ -434,8 +476,10 @@ if (typeof document !== "undefined") {
     if (!result) return AVAILABLE.has(signatureOf(pos)) ? "loading tablebase…" : `signature ${signatureOf(pos) || "(none)"} not available in this UI yet (4- and 5-piece signatures are; see sweep results below)`;
     if (result.outcome === "draw") return "draw (repetition)";
     if (result.outcome === "perpetual-win" || result.outcome === "perpetual-loss") {
+      // Legacy tablebase without DTM for these positions; current
+      // tablebases encode them as ordinary wins with DTM.
       const winner = result.outcome === "perpetual-win" ? pos.turn : 1 - pos.turn;
-      return `${winner === SENTE ? "sente" : "gote"} wins (opponent cannot avoid mate or illegal continuous-check repetition)`;
+      return `${winner === SENTE ? "sente" : "gote"} wins`;
     }
     const winner = result.outcome === "win" ? pos.turn : 1 - pos.turn;
     return `${winner === SENTE ? "sente" : "gote"} wins in ${result.dtm} plies`;
@@ -470,8 +514,12 @@ if (typeof document !== "undefined") {
       `gote hand: ${handText(GOTE)} / sente hand: ${handText(SENTE)} / ${current.turn === SENTE ? "sente" : "gote"} to move` +
       (inCheck(current, current.turn) ? " (in check)" : "");
     const result = lookup(current);
-    $("outcome").textContent = outcomeText(current, result);
-    if (result && result.dtm !== null && window.MathJax && MathJax.typesetPromise) {
+    $("outcome").textContent = gameResult
+      ? (gameResult.draw
+          ? "draw (repetition)"
+          : `${gameResult.winner === SENTE ? "sente" : "gote"} wins (continuous-check repetition)`)
+      : outcomeText(current, result);
+    if (!gameResult && result && result.dtm !== null && window.MathJax && MathJax.typesetPromise) {
       const span = document.createElement("span");
       span.textContent = ` \\(d = ${result.dtm}\\)`;
       $("outcome").appendChild(span);
@@ -479,21 +527,51 @@ if (typeof document !== "undefined") {
     }
     const movesDiv = $("moves");
     movesDiv.innerHTML = "";
+    const positions = [...history.map((h) => h.pos), current];
     for (const mv of legalMoves(current)) {
       const next = apply(current, mv);
       const nextResult = lookup(next);
+      const rep = gameResult ? null : repetitionKind(positions, next);
       const btn = document.createElement("button");
-      btn.textContent = `${moveToUsi(mv)} → ${outcomeText(next, nextResult)}`;
-      if (result && nextResult) {
-        const optimal =
-          (result.outcome === "win" && nextResult.outcome === "loss" && nextResult.dtm === result.dtm - 1) ||
-          (result.outcome === "loss" && nextResult.outcome === "win" && nextResult.dtm === result.dtm - 1) ||
-          (result.outcome === "draw" && nextResult.outcome === "draw") ||
-          (result.outcome === "perpetual-win" && nextResult.outcome === "perpetual-loss") ||
-          (result.outcome === "perpetual-loss" && nextResult.outcome === "perpetual-win");
-        if (optimal) btn.className = "optimal";
+      if (rep === "illegal") {
+        btn.textContent = `${moveToUsi(mv)} → illegal (continuous-check repetition)`;
+        btn.disabled = true;
+        btn.className = "illegal";
+      } else if (rep === "win") {
+        btn.textContent = `${moveToUsi(mv)} → ${current.turn === SENTE ? "sente" : "gote"} wins (continuous-check repetition)`;
+        btn.className = "optimal";
+        btn.onclick = () => {
+          history.push({ pos: current, gameResult });
+          gameResult = { winner: current.turn };
+          current = next;
+          render();
+        };
+      } else if (rep === "draw") {
+        btn.textContent = `${moveToUsi(mv)} → draw (repetition)`;
+        btn.onclick = () => {
+          history.push({ pos: current, gameResult });
+          gameResult = { draw: true };
+          current = next;
+          render();
+        };
+      } else {
+        btn.textContent = `${moveToUsi(mv)} → ${outcomeText(next, nextResult)}`;
+        if (!gameResult && result && nextResult) {
+          const optimal =
+            (result.outcome === "win" && nextResult.outcome === "loss" && nextResult.dtm === result.dtm - 1) ||
+            (result.outcome === "loss" && nextResult.outcome === "win" && nextResult.dtm === result.dtm - 1) ||
+            (result.outcome === "draw" && nextResult.outcome === "draw") ||
+            (result.outcome === "perpetual-win" && nextResult.outcome === "perpetual-loss") ||
+            (result.outcome === "perpetual-loss" && nextResult.outcome === "perpetual-win");
+          if (optimal) btn.className = "optimal";
+        }
+        btn.disabled = !!gameResult;
+        btn.onclick = () => {
+          history.push({ pos: current, gameResult });
+          current = next;
+          render();
+        };
       }
-      btn.onclick = () => { history.push(current); current = next; render(); };
       movesDiv.appendChild(btn);
     }
     $("back").disabled = history.length === 0;
@@ -570,8 +648,9 @@ if (typeof document !== "undefined") {
     }
     $("load").onclick = () => {
       try {
-        history.push(current);
         current = parseSfen($("sfen").value);
+        history.length = 0;
+        gameResult = null;
         render();
       } catch (e) {
         $("outcome").textContent = "position notation error: " + e.message;
@@ -581,12 +660,29 @@ if (typeof document !== "undefined") {
       if (location.hash.length > 1) {
         try {
           const next = parseSfen(decodeURIComponent(location.hash.slice(1)));
-          if (toSfen(next) !== toSfen(current)) { history.push(current); current = next; render(); }
+          if (toSfen(next) !== toSfen(current)) {
+            current = next;
+            history.length = 0;
+            gameResult = null;
+            render();
+          }
         } catch { /* ignore bad hash */ }
       }
     });
-    $("back").onclick = () => { if (history.length) { current = history.pop(); render(); } };
-    $("reset").onclick = () => { history.push(current); current = parseSfen("2k/3/K2 b SPsp"); render(); };
+    $("back").onclick = () => {
+      if (history.length) {
+        const prev = history.pop();
+        current = prev.pos;
+        gameResult = prev.gameResult;
+        render();
+      }
+    };
+    $("reset").onclick = () => {
+      current = parseSfen("2k/3/K2 b SPsp");
+      history.length = 0;
+      gameResult = null;
+      render();
+    };
     render();
   });
 }

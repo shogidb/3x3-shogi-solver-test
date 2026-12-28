@@ -3167,7 +3167,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         arena: Vec<u32>,
         offsets: Vec<u32>,
         lens: Vec<u16>,
-        values: Vec<i16>,
+        values: Vec<i32>,
         flags: Vec<i8>, // 0 exact, 1 lower bound, 2 upper bound
         // Hash-only mode (SH33_PERP_HASH_MEMO): store only the
         // 64-bit state hash instead of the key in the arena.
@@ -3325,6 +3325,16 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             }
             ((a as u128) << 64) | (b | 1) as u128
         }
+        /// Slot hash: must be identical in get/insert/rehash and
+        /// recoverable from the stored entry alone. Bit 0 is
+        /// cleared because stored hashes force it to 1.
+        fn slot_hash(&self, key: &[u32]) -> u64 {
+            if self.hash_mode && !self.hash64_mode {
+                Self::hash128(key) as u64 & !1
+            } else {
+                Self::hash(key) & !1
+            }
+        }
         fn key_of(&self, id: usize) -> &[u32] {
             let off = self.offsets[id] as usize;
             &self.arena[off..off + self.lens[id] as usize]
@@ -3349,7 +3359,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 }
             }
             let mask = self.table.len() - 1;
-            let mut slot = (h as usize) & mask;
+            let mut slot = (self.slot_hash(key) as usize) & mask;
             loop {
                 let entry = self.table[slot];
                 if entry == 0 {
@@ -3362,7 +3372,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                     self.key_of(id) == key
                 };
                 if hit {
-                    return Some((self.values[id] as i32, self.flags[id]));
+                    return Some((self.values[id], self.flags[id]));
                 }
                 slot = (slot + 1) & mask;
             }
@@ -3377,11 +3387,11 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 let mask = new_table.len() - 1;
                 for id in 0..self.values.len() {
                     let h = if self.hash_mode && self.hash64_mode {
-                        self.hashes64[id]
+                        self.hashes64[id] & !1
                     } else if self.hash_mode {
-                        self.hashes[id] as u64
+                        self.hashes[id] as u64 & !1
                     } else {
-                        Self::hash(self.key_of(id))
+                        Self::hash(self.key_of(id)) & !1
                     };
                     let mut slot = (h as usize) & mask;
                     while new_table[slot] != 0 {
@@ -3399,10 +3409,10 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 self.lens.push(key.len() as u16);
                 self.arena.extend_from_slice(key);
             }
-            self.values.push(value.clamp(-30000, 30000) as i16);
+            self.values.push(value);
             self.flags.push(flag);
             let mask = self.table.len() - 1;
-            let mut slot = (Self::hash(key) as usize) & mask;
+            let mut slot = (self.slot_hash(key) as usize) & mask;
             while self.table[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
@@ -3423,6 +3433,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         comp: Vec<u32>,
         memo: Memo,
         memo_cap: Option<usize>,
+        exact: bool,
     }
     impl Search<'_> {
         /// (value, dtm, perpetual) of a full position, via canonical key.
@@ -3456,8 +3467,12 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         /// collapses histories that the naive sequence state
         /// distinguishes.
         fn solve(&mut self, state: &[u32], mut alpha: i32, mut beta: i32) -> i32 {
-            let alpha_orig = alpha;
-            let beta_orig = beta;
+            if self.exact {
+                // Exact DP: full window everywhere, exact-only memo.
+                // No alpha-beta/PVS bound is ever returned or stored.
+                alpha = -INF;
+                beta = INF;
+            }
             if let Some((v, flag)) = self.memo.get(state) {
                 match flag {
                     0 => return v,
@@ -3468,6 +3483,12 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                     return v;
                 }
             }
+            // Bound flags must be judged against the window actually
+            // searched (after memo tightening), not the caller's
+            // window: failing low against a memo-raised alpha only
+            // proves a lower bound, not an exact value.
+            let alpha_orig = alpha;
+            let beta_orig = beta;
             let pos = self.positions[state[0] as usize];
             let mover = pos.turn;
             let mut best = if mover == self.attacker { INF } else { -INF };
@@ -3526,7 +3547,6 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             } else {
                 moves.sort_by_key(|m| -m.0);
             }
-            let mut first_move = true;
             for (_, next, gives_check, value, dtm, perpetual) in moves {
                 let move_value = if value != 0 {
                     let winner = if value == 1 { next.turn } else { 1 - next.turn };
@@ -3612,49 +3632,19 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             if track && !inserted {
                                 new_state.push(next_idx | (1 << 24) | (1 << 26) | (1 << 27));
                             }
-                            // Principal-variation search: null-window
-                            // probe for non-first moves.
-                            let v = if first_move {
-                                self.solve(
-                                    &new_state,
-                                    alpha.saturating_sub(1),
-                                    beta.saturating_sub(1),
-                                )
-                            } else if mover == self.attacker {
-                                let probe = self.solve(
-                                    &new_state,
-                                    beta.saturating_sub(2),
-                                    beta.saturating_sub(1),
-                                );
-                                if probe < beta.saturating_sub(1)
-                                    && probe > alpha.saturating_sub(1)
-                                {
-                                    self.solve(
-                                        &new_state,
-                                        alpha.saturating_sub(1),
-                                        beta.saturating_sub(1),
-                                    )
-                                } else {
-                                    probe
-                                }
-                            } else {
-                                let probe = self.solve(
-                                    &new_state,
-                                    alpha.saturating_sub(2),
-                                    alpha.saturating_sub(1),
-                                );
-                                if probe > alpha.saturating_sub(1)
-                                    && probe < beta.saturating_sub(1)
-                                {
-                                    self.solve(
-                                        &new_state,
-                                        alpha.saturating_sub(1),
-                                        beta.saturating_sub(1),
-                                    )
-                                } else {
-                                    probe
-                                }
-                            };
+                            // No PVS/null-window probes: a probe
+                            // bound reused as a move value made
+                            // DTMs too small on some roots (GGSNNN:
+                            // 157 entries vs retrograde attractor,
+                            // 2026-12-29). Plain alpha-beta with
+                            // bound-flagged memo entries, judged
+                            // against the tightened window, matches
+                            // retrograde exactly.
+                            let v = self.solve(
+                                &new_state,
+                                alpha.saturating_sub(1),
+                                beta.saturating_sub(1),
+                            );
                             if v >= INF {
                                 INF
                             } else {
@@ -3664,7 +3654,6 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                     }
                 };
                 any_legal = true;
-                first_move = false;
                 if mover == self.attacker {
                     best = best.min(move_value);
                     beta = beta.min(best);
@@ -3688,7 +3677,9 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             } else {
                 best
             };
-            let flag = if result <= alpha_orig {
+            let flag = if self.exact {
+                0
+            } else if result <= alpha_orig {
                 2
             } else if result >= beta_orig {
                 1
@@ -4086,6 +4077,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                         memo_cap: std::env::var("SH33_PERP_MEMO_CAP")
                             .ok()
                             .and_then(|v| v.parse().ok()),
+                        exact: std::env::var_os("SH33_PERP_EXACT").is_some(),
                     };
                     // Checkpoint/resume: SH33_PERP_CHECKPOINT=<path>
                     // appends "attacker index dtm" per finished root

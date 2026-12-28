@@ -613,18 +613,38 @@ if (typeof document !== "undefined") {
       const items = [];
       for (const size of ["5", "4"]) {
         const ul = $("hardest-list-" + size);
-        for (const [sig, sfen, dtm, maxDtm] of data[size]) {
+        for (const e of data[size]) {
           const li = document.createElement("li");
-          const a = document.createElement("a");
-          a.href = "#" + encodeURIComponent(sfen);
-          a.textContent = sig;
-          li.appendChild(a);
+          const head = document.createElement("a");
+          head.href = "#" + encodeURIComponent(e.first.sfens[0]);
+          head.textContent = e.sig;
+          li.appendChild(head);
           li.appendChild(document.createTextNode(
-            ` ${dtm} plies` + (maxDtm !== dtm ? ` (max DTM ${maxDtm})` : "") + ": "));
-          const code = document.createElement("code");
-          code.textContent = sfen;
-          li.appendChild(code);
-          li.dataset.sig = sig;
+            ` ${e.first.dtm} plies` +
+            (e.max_dtm !== e.first.dtm ? ` (max DTM ${e.max_dtm})` : "") +
+            (e.v4 === false ? " (v3, conversion pending)" : "")));
+          // All positions tied for 1st, then 2nd (distinct DTM).
+          for (const [label, tier] of [["1st", e.first], ["2nd", e.second]]) {
+            if (!tier || tier.dtm === null) continue;
+            const det = document.createElement("details");
+            const sum = document.createElement("summary");
+            sum.textContent = `${label}: ${tier.dtm} plies × ${tier.sfens.length}`;
+            det.appendChild(sum);
+            const sub = document.createElement("ul");
+            for (const sfen of tier.sfens) {
+              const sli = document.createElement("li");
+              const a = document.createElement("a");
+              a.href = "#" + encodeURIComponent(sfen);
+              const code = document.createElement("code");
+              code.textContent = sfen;
+              a.appendChild(code);
+              sli.appendChild(a);
+              sub.appendChild(sli);
+            }
+            det.appendChild(sub);
+            li.appendChild(det);
+          }
+          li.dataset.sig = e.sig;
           ul.appendChild(li);
           items.push(li);
         }

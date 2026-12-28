@@ -3202,6 +3202,11 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             .and_then(|v| v.parse().ok()),
                     };
                     let mut results = Vec::new();
+                    let root_chunk: usize = std::env::var("SH33_PERP_ROOT_CHUNK")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let mut roots_done = 0usize;
                     for i in 0..solution.keys.len() {
                         if solution.perpetual[i] == 0 {
                             continue;
@@ -3215,9 +3220,12 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                         if root_attacker != attacker {
                             continue;
                         }
-                        if std::env::var_os("SH33_PERP_PER_ROOT").is_some() {
+                        if std::env::var_os("SH33_PERP_PER_ROOT").is_some()
+                            || (root_chunk > 0 && roots_done > 0 && roots_done % root_chunk == 0)
+                        {
                             search.memo = Memo::new();
                         }
+                        roots_done += 1;
                         let root_idx = pos_index[&solution.keys[i]];
                         let mut state = vec![root_idx];
                         if search.cyclic[root_idx as usize] {

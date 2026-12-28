@@ -3212,6 +3212,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             let mut succ: Vec<u32> = Vec::new();
             let mut succ_off: Vec<u32> = vec![0];
             let mut term: Vec<i32> = Vec::new();
+            let mut turn_of: Vec<bool> = Vec::new(); // true = attacker to move
             let mut head = 0usize;
             while head < offsets.len() {
                 let id = head;
@@ -3219,6 +3220,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 let state = key_slice(&arena, &offsets, &lens, id).to_vec();
                 let pos = self.positions[state[0] as usize];
                 let trans = self.transitions(&state);
+                turn_of.push(pos.turn == self.attacker);
                 if trans.is_empty() {
                     term.push(if pos.turn == self.attacker { INF } else { 0 });
                     succ_off.push(succ.len() as u32);
@@ -3242,6 +3244,9 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
             let n = offsets.len();
             eprintln!("[retrograde] attacker {} abstract states {} arena {} edges {}", self.attacker, n, arena.len(), succ.len());
             drop(table);
+            drop(arena);
+            drop(offsets);
+            drop(lens);
             // Reverse edges CSR.
             let mut pred_count = vec![0u32; n];
             for &t in &succ { pred_count[t as usize] += 1; }
@@ -3271,9 +3276,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 layers[d].push(id);
             };
             for id in 0..n {
-                let state = key_slice(&arena, &offsets, &lens, id).to_vec();
-                let pos = self.positions[state[0] as usize];
-                if pos.turn == self.attacker {
+                if turn_of[id] {
                     if term[id] < INF { push_layer(&mut layers, term[id], id as u32); }
                 } else {
                     worst[id] = term[id];
@@ -3292,9 +3295,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                     for &p in &pred[pred_off[id] as usize..pred_off[id + 1] as usize] {
                         let p = p as usize;
                         if dist[p] >= 0 { continue; }
-                        let state = key_slice(&arena, &offsets, &lens, p).to_vec();
-                        let pos = self.positions[state[0] as usize];
-                        if pos.turn == self.attacker {
+                        if turn_of[p] {
                             push_layer(&mut layers, d as i32 + 1, p as u32);
                         } else {
                             worst[p] = worst[p].max(d as i32 + 1);

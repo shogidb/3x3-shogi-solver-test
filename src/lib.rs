@@ -2789,6 +2789,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         pos_index: &'a std::collections::HashMap<u128, u32>,
         attacker: u8,
         cyclic: Vec<bool>,
+        comp: Vec<u32>,
         memo: Memo,
         memo_cap: Option<usize>,
     }
@@ -2915,7 +2916,13 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                         INF // opponent's perpetual region
                     } else {
                         let next_idx = self.pos_index[&next.key()];
-                        let entries = &state[1..];
+                        let entries: &[u32] = if self.comp[next_idx as usize]
+                            == self.comp[state[0] as usize]
+                        {
+                            &state[1..]
+                        } else {
+                            &[]
+                        };
                         let found = entries
                             .binary_search_by_key(&next_idx, |e| e & 0x00ff_ffff)
                             .ok();
@@ -3101,7 +3108,13 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                     continue;
                 }
                 let next_idx = self.pos_index[&next.key()];
-                let entries = &state[1..];
+                let entries: &[u32] = if self.comp[next_idx as usize]
+                            == self.comp[state[0] as usize]
+                        {
+                            &state[1..]
+                        } else {
+                            &[]
+                        };
                 let found = entries.binary_search_by_key(&next_idx, |e| e & 0x00ff_ffff).ok();
                 let count = found.map(|j| (entries[j] >> 24) & 3).unwrap_or(0);
                 if count >= 3 {
@@ -3325,7 +3338,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                     // entries. Transient positions are never
                     // revisited, and omitting them collapses the
                     // abstract state space.
-                    let cyclic = {
+                    let (cyclic, comp) = {
                         let n = positions.len();
                         let mut edges: Vec<Vec<u32>> = vec![Vec::new(); n];
                         for (i, pos) in positions.iter().enumerate() {
@@ -3366,6 +3379,8 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                         let mut on_stack = vec![false; n];
                         let mut stack: Vec<u32> = Vec::new();
                         let mut cyclic = vec![false; n];
+                        let mut comp_id = vec![0u32; n];
+                        let mut next_comp = 0u32;
                         let mut counter = 0u32;
                         for start in 0..n as u32 {
                             if index_of[start as usize] != u32::MAX {
@@ -3408,6 +3423,10 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                                                 break;
                                             }
                                         }
+                                        for &w in &comp {
+                                            comp_id[w as usize] = next_comp;
+                                        }
+                                        next_comp += 1;
                                         if comp.len() > 1 {
                                             for w in comp {
                                                 cyclic[w as usize] = true;
@@ -3422,7 +3441,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             cyclic.iter().filter(|&&c| c).count(),
                             n
                         );
-                        cyclic
+                        (cyclic, comp_id)
                     };
                     let mut search = Search {
                         solution,
@@ -3431,6 +3450,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                         pos_index: &pos_index,
                         attacker,
                         cyclic,
+                        comp,
                         memo: Memo::new(),
                         memo_cap: std::env::var("SH33_PERP_MEMO_CAP")
                             .ok()

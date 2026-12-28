@@ -133,6 +133,32 @@ fn main() {
                 start.elapsed().as_secs_f64()
             );
         }
+        Some("hardest-tb") => {
+            // Hardest sente-to-move win in a compact tb file:
+            // prints "<sig> <sfen> <dtm> <max_dtm>".
+            let solution =
+                Solution::load(std::path::Path::new(args.get(2).expect("tablebase path")))
+                    .expect("load tablebase");
+            let mut best: Option<(i16, usize)> = None;
+            let mut max_dtm = 0i16;
+            for i in 0..solution.keys.len() {
+                max_dtm = max_dtm.max(solution.dtm[i]);
+                // value 1 = side to move wins; turn bit 96 = gote.
+                if solution.value[i] == 1 && (solution.keys[i] >> 96) & 1 == 0 {
+                    if best.map_or(true, |(d, _)| solution.dtm[i] > d) {
+                        best = Some((solution.dtm[i], i));
+                    }
+                }
+            }
+            let (dtm, i) = best.expect("a sente win exists");
+            println!(
+                "{} {} {} {}",
+                material_to_str(solution.material),
+                Position::from_key(solution.keys[i]).to_sfen(),
+                dtm,
+                max_dtm
+            );
+        }
         Some("probe") => {
             let solution =
                 Solution::load(std::path::Path::new(args.get(2).expect("tablebase path")))

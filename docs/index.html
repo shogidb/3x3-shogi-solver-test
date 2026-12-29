@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>3x3 shogi strong solving</title>
+<title>3x3 shogi solver</title>
 <style>
   body { font-family: sans-serif; margin: 1rem auto; padding: 0 1rem;
          max-width: 46rem; line-height: 1.5; }
@@ -17,7 +17,7 @@
             align-items: center; justify-content: center; font-size: 2rem; }
   .gote { transform: rotate(180deg); display: inline-block; }
   .promoted { color: #b00; }
-  #hands { margin: 0.3rem 0; }
+  #hands, #gote-hand { margin: 0.3rem 0; }
   #outcome { font-size: 1.3rem; font-weight: bold; margin: 0.3rem 0; }
   #moves { margin: 0.6rem 0; line-height: 1.9; font-family: monospace; }
   #moves a { white-space: nowrap; }
@@ -38,8 +38,9 @@
 </style>
 </head>
 <body>
-<h1>3x3 shogi strong solving</h1>
+<h1>3x3 shogi solver</h1>
 <p id="status" aria-live="polite">Loading…</p>
+<p id="gote-hand"></p>
 <div id="board"></div>
 <p id="hands"></p>
 <p id="outcome"></p>

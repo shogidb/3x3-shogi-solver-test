@@ -481,21 +481,19 @@ if (typeof document !== "undefined") {
     if (result.outcome === "perpetual-win" || result.outcome === "perpetual-loss") {
       // Legacy tablebase without DTM for these positions; current
       // tablebases encode them as ordinary wins with DTM.
-      const winner = result.outcome === "perpetual-win" ? pos.turn : 1 - pos.turn;
-      return `${winner === SENTE ? "sente" : "gote"} wins`;
+      return result.outcome === "perpetual-win" ? "win" : "loss";
     }
-    const winner = result.outcome === "win" ? pos.turn : 1 - pos.turn;
-    return `${winner === SENTE ? "sente" : "gote"} wins in ${result.dtm} plies`;
+    return `${result.outcome} in ${result.dtm} plies`;
   }
 
+  // From the mover's perspective (mover = side not to move in `pos`,
+  // the position after the move): "win 26" / "loss 25" / "draw".
+  // The number is plies from that next position.
   function outcomeShort(pos, result) {
     if (result.outcome === "draw") return "draw";
-    if (result.outcome === "perpetual-win" || result.outcome === "perpetual-loss") {
-      const winner = result.outcome === "perpetual-win" ? pos.turn : 1 - pos.turn;
-      return winner === SENTE ? "sente" : "gote";
-    }
-    const winner = result.outcome === "win" ? pos.turn : 1 - pos.turn;
-    return `${winner === SENTE ? "sente" : "gote"} ${result.dtm}`;
+    if (result.outcome === "perpetual-win") return "loss";
+    if (result.outcome === "perpetual-loss") return "win";
+    return `${result.outcome === "loss" ? "win" : "loss"} ${result.dtm}`;
   }
 
   let loadError = null; // tablebase fetch/decode error message, if any
@@ -542,14 +540,15 @@ if (typeof document !== "undefined") {
       }
       return parts.join(" ") || "none";
     };
+    $("gote-hand").textContent = `gote hand: ${handText(GOTE)}`;
     $("hands").textContent =
-      `gote hand: ${handText(GOTE)} / sente hand: ${handText(SENTE)} / ${current.turn === SENTE ? "sente" : "gote"} to move` +
+      `sente hand: ${handText(SENTE)} / ${current.turn === SENTE ? "sente" : "gote"} to move` +
       (inCheck(current, current.turn) ? " (in check)" : "");
     const result = lookup(current);
     $("outcome").textContent = gameResult
       ? (gameResult.draw
           ? "draw (repetition)"
-          : `${gameResult.winner === SENTE ? "sente" : "gote"} wins`)
+          : (gameResult.winner === current.turn ? "win" : "loss"))
       : outcomeText(current, result);
     const movesDiv = $("moves");
     movesDiv.innerHTML = "";
@@ -581,6 +580,10 @@ if (typeof document !== "undefined") {
         history.push({ pos: current, gameResult });
         if (gr) gameResult = gr;
         current = next;
+        try {
+          window.history.pushState(null, "",
+            "?sfen=" + encodeURIComponent(toSfen(current)).replace(/%20/g, "+"));
+        } catch { /* file:// etc. */ }
         render();
       };
       let el;
@@ -593,7 +596,7 @@ if (typeof document !== "undefined") {
         el = document.createElement("a");
         el.href = "?sfen=" + encodeURIComponent(toSfen(next)).replace(/%20/g, "+");
         if (rep === "win") {
-          el.textContent = `${moveToUsi(mv)} (${current.turn === SENTE ? "sente" : "gote"})`;
+          el.textContent = `${moveToUsi(mv)} (win)`;
           el.className = "optimal";
           el.onclick = play({ winner: current.turn });
         } else if (rep === "draw") {
@@ -603,15 +606,10 @@ if (typeof document !== "undefined") {
           el.textContent = nextResult
             ? `${moveToUsi(mv)} (${outcomeShort(next, nextResult)})`
             : moveToUsi(mv);
-          if (!gameResult && result && nextResult) {
-            const optimal =
-              (result.outcome === "win" && nextResult.outcome === "loss" && nextResult.dtm === extremalDtm) ||
-              (result.outcome === "loss" && nextResult.outcome === "win" && nextResult.dtm === extremalDtm) ||
-              (result.outcome === "draw" && nextResult.outcome === "draw") ||
-              (result.outcome === "perpetual-win" && nextResult.outcome === "perpetual-loss") ||
-              (result.outcome === "perpetual-loss" && nextResult.outcome === "perpetual-win");
-            if (optimal) el.className = "optimal";
-          }
+          // Bold every move that wins for the mover, shortest or not.
+          if (!gameResult && nextResult &&
+              (nextResult.outcome === "loss" || nextResult.outcome === "perpetual-loss"))
+            el.className = "optimal";
           if (gameResult) { el.removeAttribute("href"); el.className += " disabled"; }
           else el.onclick = play(null);
         }
@@ -797,9 +795,17 @@ if (typeof document !== "undefined") {
         try {
           const next = parseSfen(q);
           if (toSfen(next) !== toSfen(current)) {
+            // Browser back/forward: if it lands on the previous
+            // position in our session history, pop back to it.
+            const last = history[history.length - 1];
+            if (last && toSfen(last.pos) === toSfen(next)) {
+              history.pop();
+              gameResult = last.gameResult;
+            } else {
+              history.length = 0;
+              gameResult = null;
+            }
             current = next;
-            history.length = 0;
-            gameResult = null;
             render();
           }
         } catch { /* ignore bad query */ }

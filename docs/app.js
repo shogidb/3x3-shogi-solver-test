@@ -555,7 +555,15 @@ if (typeof document !== "undefined") {
     const movesDiv = $("moves");
     movesDiv.innerHTML = "";
     const positions = [...history.map((h) => h.pos), current];
-    const moveInfos = legalMoves(current).map((mv) => {
+    // Sort by destination square (1a,1b,1c,2a,...), then origin
+    // square in the same order; drops after board moves to the
+    // same square, ordered by piece kind.
+    const sqKey = (sq) => `${3 - fileOf(sq)}${"abc"[rankOf(sq)]}`;
+    const sortedMoves = legalMoves(current).sort((a, b) =>
+      sqKey(a.to).localeCompare(sqKey(b.to)) ||
+      (a.from === null ? "9z" : sqKey(a.from)).localeCompare(b.from === null ? "9z" : sqKey(b.from)) ||
+      a.kind - b.kind || (a.promote ? 1 : 0) - (b.promote ? 1 : 0));
+    const moveInfos = sortedMoves.map((mv) => {
       const next = apply(current, mv);
       return { mv, next, nextResult: lookup(next), rep: gameResult ? null : repetitionKind(positions, next) };
     });

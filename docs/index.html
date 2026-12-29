@@ -78,10 +78,11 @@ distance to the end of the game in plies, and optimal moves.
 Continuous-check repetition is an illegal move: if a move would
 complete it given the play history, it is shown as illegal and cannot
 be played. Click a legal move to go to the resulting position.
-Optimal moves are outlined in green. Enter any position with 4 or 5
-non-king pieces; its tablebase (zstd-compressed, a few MB) is loaded
+Winning moves are bold. Enter any position with 4, 5 or 6
+non-king pieces; its tablebase (zstd-compressed) is loaded
 on demand per signature. Tablebases are also distributed via GitHub
-Releases (<code>tb-4piece</code>, <code>tb-5piece</code>). The board
+Releases (<code>tb-4piece</code>, <code>tb-5piece</code>; 6-piece via
+the shard repositories below). The board
 alone has 29<sup>9</sup> ≈ 1.45×10<sup>13</sup> configurations.</p>
 <p>Position notation is 3x3 SFEN: ranks separated by <code>/</code>,
 sente uppercase, gote lowercase, <code>+</code> for promoted pieces,
@@ -90,16 +91,15 @@ Example: <code>2k/3/K2 b SPsp</code> (the silver+pawn initial position) is a sen
 <p>Each material signature is a different game; the hardest list above
 covers 1326 signatures (196 four-piece + 402 five-piece + 728 of 729
 six-piece; the RBSNLP hardest entry follows its exact-DTM conversion).</p>
-<p>6-piece tablebases are not yet downloadable in this UI: the raw
-tablebases total ~55 GB (zstd ~5-6 GB estimated), far beyond the 1 GB
-GitHub Pages site limit that already holds the 4- and 5-piece tables
-(~595 MB). Distribution design (selective bundling / external hosting)
-is pending; the hardest positions above are from the solved 6-piece
-results (mate DTM; exact continuous-check DTM conversion pending, so
-a perpetual-check line could in principle exceed the listed distance).
-<code>RBSNLP</code> (202,907,940 canonical positions) has been solved;
-its hardest entry and the exact continuous-check DTM conversion for all
-729 six-piece signatures are in progress.</p>
+<p>6-piece exact-DTM tablebases (725 of 729 signatures converted;
+<code>RRGGNN</code>, <code>RRGLPP</code>, <code>RRGLLP</code> and
+<code>RBSNLP</code> pending) total ~5.2 GB zstd-compressed, beyond a
+single 1 GB GitHub Pages site. They are temporarily hosted on seven
+shard Pages sites (<code>3x3-shogi-solver-01</code> ..
+<code>-07</code>, release assets bundled same-origin) and fetched
+cross-origin per signature; a permanent distribution method will
+replace this. The hardest list above uses exact DTM for the 725
+converted signatures.</p>
 <h2>Sweep results so far</h2>
 <p>Strong solving by material signature (multiset of non-king pieces,
 within real shogi piece caps), canonical positions under the symmetry

@@ -521,3 +521,214 @@ fn predecessors_match_forward_generation_rbnp() {
     // existing helper in this file (ae9f92a).
     assert_predecessors_match_forward("RBNP", 1_434_926, 1);
 }
+
+// ---- Checkpoint/resume equivalence and rejection ----
+//
+// The checkpoint stores round-1 perpetual roots only; later
+// exact_dtm_all rounds (worklist filtered F / legacy) never read
+// it. These tests use the explicit-path seam
+// (exact_dtm_all_with_checkpoint / perpetual_dtm_with_checkpoint)
+// and never touch SH33_PERP_CHECKPOINT: env vars are
+// process-global and cargo test runs tests in parallel, so
+// setting it here would corrupt sibling tests. Oracles are also
+// computed through the seam with None, so the tests are immune
+// to a checkpoint env var leaking in from the shell.
+
+use std::path::{Path, PathBuf};
+
+fn ckpt_temp(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "shogi33-ckpt-{}-{tag}.ckpt",
+        std::process::id()
+    ))
+}
+
+/// Root lines of a checkpoint file as (attacker, index, dtm);
+/// panics on any malformed line, so a clean return also proves
+/// the file is well-formed (header + 4-field lines).
+fn ckpt_root_lines(path: &Path) -> Vec<(u8, usize, i32)> {
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(text.ends_with('\n'), "{}: no trailing newline", path.display());
+    let mut lines = text.lines();
+    let header = lines.next().expect("checkpoint header");
+    assert!(header.starts_with("SH33CKPT1 version="), "header: {header}");
+    lines
+        .map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            assert_eq!(f.len(), 4, "checkpoint line: {l}");
+            (
+                f[0].parse().unwrap(),
+                f[1].parse().unwrap(),
+                f[2].parse().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Assert the checkpoint at `path` records exactly the perpetual
+/// roots of `sol`, once each, with round-1 values `pdtm`.
+fn assert_ckpt_complete(path: &Path, sol: &Solution, pdtm: &[i16]) {
+    let roots = ckpt_root_lines(path);
+    let want: std::collections::HashSet<usize> =
+        (0..sol.len()).filter(|&i| sol.perpetual[i] != 0).collect();
+    assert_eq!(roots.len(), want.len(), "checkpoint root line count");
+    let mut seen = std::collections::HashSet::new();
+    for &(a, i, v) in &roots {
+        assert!(want.contains(&i), "checkpoint non-root index {i}");
+        assert!(seen.insert(i), "checkpoint duplicate index {i}");
+        let pos = Position::from_key(sol.keys[i]);
+        let root_attacker = if sol.perpetual[i] == 1 {
+            pos.turn
+        } else {
+            1 - pos.turn
+        };
+        assert_eq!(a, root_attacker, "checkpoint attacker at {i}");
+        assert_eq!(v, pdtm[i] as i32, "checkpoint value at {i}");
+    }
+}
+
+fn ckpt_stale_files(path: &Path) -> Vec<PathBuf> {
+    let prefix = format!("{}.stale-", path.file_name().unwrap().to_string_lossy());
+    std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&prefix)
+        })
+        .collect()
+}
+
+fn ckpt_cleanup(path: &Path) {
+    std::fs::remove_file(path).ok();
+    for p in ckpt_stale_files(path) {
+        std::fs::remove_file(p).ok();
+    }
+}
+
+#[test]
+fn checkpoint_resume_exact_dtm_all_sspp() {
+    // SSPP: 529,345 positions, pwin 787 + ploss 362 = 1,149
+    // perpetual roots (results/all-4piece.log); shortened mate
+    // 140, joint-shortened 92, max exact DTM 55 (test above), so
+    // resumed round 1 still feeds real worklist rounds.
+    let sol = solve(material_from_str("SSPP").unwrap());
+    assert_eq!(sol.len(), 529_345);
+    let pdtm = perpetual_dtm_with_checkpoint(&sol, None);
+    let oracle = exact_dtm_all_with_checkpoint(&sol, None);
+    assert_eq!(oracle.iter().max().copied(), Some(55));
+
+    // Uninterrupted run writing a checkpoint.
+    let full = ckpt_temp("sspp-full");
+    ckpt_cleanup(&full);
+    let got = exact_dtm_all_with_checkpoint(&sol, Some(&full));
+    assert_eq!(got, oracle, "checkpoint-writing run != oracle");
+    assert_ckpt_complete(&full, &sol, &pdtm);
+    assert_eq!(ckpt_root_lines(&full).len(), 1_149);
+
+    // Full-hit resume: every root comes from the checkpoint.
+    // Proof the hit path was taken: the file is byte-identical
+    // afterwards (recomputed roots would append duplicates).
+    let before = std::fs::read(&full).unwrap();
+    let got = exact_dtm_all_with_checkpoint(&sol, Some(&full));
+    assert_eq!(got, oracle, "full-hit resume != oracle");
+    assert_eq!(std::fs::read(&full).unwrap(), before, "full-hit appended");
+
+    // Interrupted resume: header + first third of the root lines,
+    // as after a crash between batched flushes.
+    let text = String::from_utf8(before).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let partial = ckpt_temp("sspp-partial");
+    ckpt_cleanup(&partial);
+    std::fs::write(&partial, lines[..1 + 383].join("\n") + "\n").unwrap();
+    let got = exact_dtm_all_with_checkpoint(&sol, Some(&partial));
+    assert_eq!(got, oracle, "partial resume != oracle");
+    assert_ckpt_complete(&partial, &sol, &pdtm);
+
+    ckpt_cleanup(&full);
+    ckpt_cleanup(&partial);
+}
+
+#[test]
+fn checkpoint_torn_tail_and_rejection_gggg() {
+    // GGGG: 10,584 positions, pwin 51 + ploss 24 = 75 perpetual
+    // roots (results/all-4piece.log), max exact DTM 35.
+    let sol = solve(material_from_str("GGGG").unwrap());
+    assert_eq!(sol.len(), 10_584);
+    let pdtm = perpetual_dtm_with_checkpoint(&sol, None);
+    let oracle = exact_dtm_all_with_checkpoint(&sol, None);
+    assert_eq!(oracle.iter().max().copied(), Some(35));
+
+    let path = ckpt_temp("gggg");
+    ckpt_cleanup(&path);
+    assert_eq!(perpetual_dtm_with_checkpoint(&sol, Some(&path)), pdtm);
+    assert_ckpt_complete(&path, &sol, &pdtm);
+    assert_eq!(ckpt_root_lines(&path).len(), 75);
+    let valid = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = valid.lines().collect();
+
+    // Torn final line: header + 37 complete roots + half a line
+    // with no trailing newline (crash during flush). Accepted as
+    // a partial checkpoint, fragment truncated, result exact.
+    let torn = format!(
+        "{}\n{}",
+        lines[..1 + 37].join("\n"),
+        &lines[1 + 37][..lines[1 + 37].len() / 2]
+    );
+    std::fs::write(&path, torn).unwrap();
+    assert_eq!(
+        exact_dtm_all_with_checkpoint(&sol, Some(&path)),
+        oracle,
+        "torn-tail resume != oracle"
+    );
+    assert_ckpt_complete(&path, &sol, &pdtm);
+    assert!(ckpt_stale_files(&path).is_empty(), "torn tail staled");
+
+    // Rejection scenarios: each must rename the file to
+    // .stale-*, recompute from scratch, and return the oracle.
+    // (a) Corrupted value, parity preserved (+2): only the line
+    //     checksum can catch this.
+    let mut corrupted: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+    let f: Vec<&str> = corrupted[38].split_whitespace().collect();
+    corrupted[38] = format!("{} {} {} {}", f[0], f[1], f[2].parse::<i32>().unwrap() + 2, f[3]);
+    // (b) Version mismatch in the header.
+    let versioned = valid.replacen("version=1", "version=999", 1);
+    assert_ne!(versioned, valid, "header carries version=1");
+    // (c) Headerless old-format file with stale (+2) values: the
+    //     pre-validation format must never be adopted.
+    let headerless = ckpt_root_lines(&path)
+        .iter()
+        .map(|&(a, i, v)| format!("{a} {i} {}", v + 2))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    // (d) Duplicate root line appended to a valid file.
+    let duplicated = format!("{valid}{}\n", lines[1]);
+
+    for (tag, content) in [
+        ("corrupt", corrupted.join("\n") + "\n"),
+        ("version", versioned),
+        ("headerless", headerless),
+        ("duplicate", duplicated),
+    ] {
+        let stale_before = ckpt_stale_files(&path).len();
+        std::fs::write(&path, content).unwrap();
+        assert_eq!(
+            exact_dtm_all_with_checkpoint(&sol, Some(&path)),
+            oracle,
+            "{tag}: rejected checkpoint changed the result"
+        );
+        assert_eq!(
+            ckpt_stale_files(&path).len(),
+            stale_before + 1,
+            "{tag}: invalid checkpoint not renamed stale"
+        );
+        // The replacement file is a complete valid checkpoint.
+        assert_ckpt_complete(&path, &sol, &pdtm);
+    }
+
+    ckpt_cleanup(&path);
+}

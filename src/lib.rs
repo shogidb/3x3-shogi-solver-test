@@ -1872,8 +1872,35 @@ pub fn perpetual_dtm_with_mate_dtm(
     solution: &Solution,
     mate_dtm: Option<&[i16]>,
 ) -> Vec<i16> {
+    // Checkpointing is only valid for the mate-DTM terminals of
+    // round 1 (mate_dtm None); later rounds never read or write it.
+    let ckpt = if mate_dtm.is_none() {
+        std::env::var_os("SH33_PERP_CHECKPOINT").map(std::path::PathBuf::from)
+    } else {
+        None
+    };
+    perpetual_dtm_with_mate_dtm_checkpoint(solution, mate_dtm, ckpt.as_deref())
+}
+
+/// Like `perpetual_dtm`, but the checkpoint path is explicit
+/// instead of read from `SH33_PERP_CHECKPOINT`. This is the seam
+/// tests use: env vars are process-global and cargo test runs
+/// tests in parallel threads, so a test must never set the env
+/// var. `None` disables checkpointing.
+pub fn perpetual_dtm_with_checkpoint(
+    solution: &Solution,
+    checkpoint: Option<&std::path::Path>,
+) -> Vec<i16> {
+    perpetual_dtm_with_mate_dtm_checkpoint(solution, None, checkpoint)
+}
+
+fn perpetual_dtm_with_mate_dtm_checkpoint(
+    solution: &Solution,
+    mate_dtm: Option<&[i16]>,
+    checkpoint: Option<&std::path::Path>,
+) -> Vec<i16> {
     let mut out = vec![-1i16; solution.keys.len()];
-    for (i, v) in perpetual_dtm_filtered(solution, mate_dtm, None).0 {
+    for (i, v) in perpetual_dtm_filtered(solution, mate_dtm, None, checkpoint).0 {
         out[i] = v;
     }
     out
@@ -1893,6 +1920,187 @@ struct FilterStats {
     valve_tripped: usize,
 }
 
+/// Checkpoint format version. Increment whenever perpetual-DTM
+/// semantics change (an fd2e7aa-class exactness fix), the root
+/// enumeration changes, or the line format changes: a checkpoint
+/// written by older semantics must never be resumed silently.
+const PERP_CHECKPOINT_VERSION: u32 = 1;
+
+/// Deterministic hash of everything a checkpointed root value
+/// depends on: material, length, canonicalisation, and per index
+/// the key, value, mate DTM (the round-1 terminals) and perpetual
+/// classification. Keys are included so an enumeration-order
+/// change cannot alias indices onto different positions.
+fn checkpoint_input_hash(solution: &Solution) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |x: u64| {
+        h ^= x;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        h ^= h >> 29;
+    };
+    for &m in &solution.material {
+        mix(m as u64);
+    }
+    mix(solution.len() as u64);
+    mix(solution.canonical as u64);
+    for i in 0..solution.len() {
+        mix(solution.keys[i] as u64);
+        mix((solution.keys[i] >> 64) as u64);
+        mix(
+            (solution.value[i] as i64 as u64)
+                ^ ((solution.dtm[i] as i64 as u64) << 8)
+                ^ ((solution.perpetual[i] as i64 as u64) << 24),
+        );
+    }
+    h
+}
+
+fn checkpoint_header(solution: &Solution, hash: u64) -> String {
+    format!(
+        "SH33CKPT1 version={} material={} len={} hash={hash:016x}",
+        PERP_CHECKPOINT_VERSION,
+        material_to_str(solution.material),
+        solution.len()
+    )
+}
+
+/// Per-line checksum: a torn write can cut a value mid-digits and
+/// still parse ("... 4" torn from "... 45"); the checksum makes
+/// that, and any in-place corruption, detectable.
+fn checkpoint_line_checksum(hash: u64, attacker: u8, i: usize, v: i32) -> u32 {
+    let mut z = hash
+        ^ ((attacker as u64) << 56)
+        ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ ((v as i64 as u64) << 1);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((z ^ (z >> 31)) >> 32) as u32
+}
+
+fn write_checkpoint_header(path: &std::path::Path, header: &str) {
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open checkpoint file");
+    writeln!(f, "{header}").expect("write checkpoint header");
+    f.sync_data().expect("sync checkpoint header");
+}
+
+/// Load and validate a checkpoint for `solution`; returns the
+/// input hash (for line checksums on append) and the finished
+/// roots. The file is trusted only if the header matches this
+/// exact solution and format version and every complete line is
+/// a checksum-valid, parity-valid, non-duplicate perpetual root
+/// with its correct attacker. Any violation renames the whole
+/// file to `<path>.stale-<unix secs>` (evidence kept, never
+/// partially adopted) and starts fresh. A torn final line (no
+/// trailing newline, the crash-during-flush case) is truncated
+/// so appends do not merge with the fragment.
+fn load_checkpoint(
+    solution: &Solution,
+    path: &std::path::Path,
+) -> (u64, std::collections::HashMap<(u8, usize), i32>) {
+    let hash = checkpoint_input_hash(solution);
+    let header = checkpoint_header(solution, hash);
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            write_checkpoint_header(path, &header);
+            return (hash, std::collections::HashMap::new());
+        }
+        Err(e) => panic!("read checkpoint {}: {e}", path.display()),
+    };
+    if bytes.is_empty() {
+        write_checkpoint_header(path, &header);
+        return (hash, std::collections::HashMap::new());
+    }
+    let parsed = (|| -> Option<(std::collections::HashMap<(u8, usize), i32>, usize)> {
+        let text = std::str::from_utf8(&bytes).ok()?;
+        // Only newline-terminated lines are complete; anything
+        // after the last newline is a torn tail.
+        let valid_len = text.rfind('\n')? + 1;
+        let mut lines = text[..valid_len].lines();
+        if lines.next()? != header {
+            return None;
+        }
+        let mut done = std::collections::HashMap::new();
+        for line in lines {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() != 4 {
+                return None;
+            }
+            let a: u8 = f[0].parse().ok()?;
+            let i: usize = f[1].parse().ok()?;
+            let v: i32 = f[2].parse().ok()?;
+            let cksum = u32::from_str_radix(f[3], 16).ok()?;
+            if cksum != checkpoint_line_checksum(hash, a, i, v) {
+                return None;
+            }
+            if i >= solution.len() || solution.perpetual[i] == 0 {
+                return None;
+            }
+            let pos = Position::from_key(solution.keys[i]);
+            let root_attacker = if solution.perpetual[i] == 1 {
+                pos.turn
+            } else {
+                1 - pos.turn
+            };
+            if a != root_attacker
+                || !(0..=i16::MAX as i32).contains(&v)
+                || (v % 2 == 1) != (solution.perpetual[i] == 1)
+                || done.insert((a, i), v).is_some()
+            {
+                return None;
+            }
+        }
+        Some((done, valid_len))
+    })();
+    match parsed {
+        Some((done, valid_len)) => {
+            if valid_len < bytes.len() {
+                eprintln!(
+                    "[checkpoint] {} truncating {} torn tail bytes",
+                    path.display(),
+                    bytes.len() - valid_len
+                );
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .expect("open checkpoint for truncate")
+                    .set_len(valid_len as u64)
+                    .expect("truncate torn checkpoint tail");
+            }
+            (hash, done)
+        }
+        None => {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut stale =
+                std::path::PathBuf::from(format!("{}.stale-{secs}", path.display()));
+            let mut k = 0;
+            while stale.exists() {
+                k += 1;
+                stale = std::path::PathBuf::from(format!(
+                    "{}.stale-{secs}-{k}",
+                    path.display()
+                ));
+            }
+            eprintln!(
+                "[checkpoint] {} invalid or stale; renaming to {} and recomputing",
+                path.display(),
+                stale.display()
+            );
+            std::fs::rename(path, &stale).expect("rename stale checkpoint");
+            write_checkpoint_header(path, &header);
+            (hash, std::collections::HashMap::new())
+        }
+    }
+}
+
 /// Filtered F: like `perpetual_dtm_with_mate_dtm`, but when
 /// `changed_mate` is `Some` (bitset over solution indices of mate
 /// entries whose terminal DTM decreased since the previous F
@@ -1908,8 +2116,26 @@ fn perpetual_dtm_filtered(
     solution: &Solution,
     mate_dtm: Option<&[i16]>,
     changed_mate: Option<&[u64]>,
+    checkpoint: Option<&std::path::Path>,
 ) -> (Vec<(usize, i16)>, FilterStats) {
     const INF: i32 = 1_000_000_000;
+    // Checkpointed roots are only valid for the mate-DTM
+    // terminals they were computed with (round 1); a filtered or
+    // later-round call must never read or write one.
+    assert!(
+        checkpoint.is_none() || (mate_dtm.is_none() && changed_mate.is_none()),
+        "checkpoint requires round-1 mate terminals"
+    );
+    assert!(
+        changed_mate.is_none() || mate_dtm.is_some(),
+        "filtered F requires mate terminals"
+    );
+    // Validate once, before the attacker loop: header/hash/line
+    // checks and stale renaming happen exactly once per call.
+    let (ckpt_hash, ckpt_done_all) = match checkpoint {
+        Some(p) => load_checkpoint(solution, p),
+        None => (0, std::collections::HashMap::new()),
+    };
 
     // Full (non-canonical) residual positions, as in
     // classify_perpetual: the history game is about absolute
@@ -2998,40 +3224,17 @@ fn perpetual_dtm_filtered(
                         exact: std::env::var_os("SH33_PERP_EXACT").is_some(),
                         mate_dtm,
                     };
-                    // Checkpoint/resume: SH33_PERP_CHECKPOINT=<path>
-                    // appends "attacker index dtm" per finished root
-                    // (flush+sync each); on restart, finished roots
-                    // are skipped. A torn final line is ignored.
-                    // Checkpointed roots are only valid for the mate-DTM
-                    // terminals they were computed with.
-                    let ckpt_path = if mate_dtm.is_none() {
-                        std::env::var_os("SH33_PERP_CHECKPOINT")
-                    } else {
-                        None
-                    };
-                    let mut ckpt_done: std::collections::HashMap<usize, i32> =
-                        std::collections::HashMap::new();
-                    assert!(
-                        changed_mate.is_none() || mate_dtm.is_some(),
-                        "filtered F requires mate terminals"
-                    );
-                    if let Some(p) = &ckpt_path {
-                        if let Ok(text) = std::fs::read_to_string(p) {
-                            for line in text.lines() {
-                                let f: Vec<&str> = line.split_whitespace().collect();
-                                if f.len() == 3 {
-                                    if let (Ok(a), Ok(i), Ok(v)) = (
-                                        f[0].parse::<u8>(),
-                                        f[1].parse::<usize>(),
-                                        f[2].parse::<i32>(),
-                                    ) {
-                                        if a == attacker {
-                                            ckpt_done.insert(i, v);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    // Checkpoint/resume: validated once by
+                    // load_checkpoint before the attacker loop;
+                    // here only this attacker's finished roots.
+                    let ckpt_path = checkpoint;
+                    let ckpt_done: std::collections::HashMap<usize, i32> =
+                        ckpt_done_all
+                            .iter()
+                            .filter(|entry| entry.0.0 == attacker)
+                            .map(|entry| (entry.0.1, *entry.1))
+                            .collect();
+                    if ckpt_path.is_some() {
                         eprintln!(
                             "[checkpoint] attacker {attacker} resuming with {} roots done",
                             ckpt_done.len()
@@ -3046,6 +3249,7 @@ fn perpetual_dtm_filtered(
                     struct Checkpoint {
                         file: Option<std::fs::File>,
                         attacker: u8,
+                        hash: u64,
                         buf: String,
                         pending: usize,
                     }
@@ -3055,7 +3259,12 @@ fn perpetual_dtm_filtered(
                                 return;
                             }
                             use std::fmt::Write as _;
-                            let _ = writeln!(self.buf, "{} {i} {v}", self.attacker);
+                            let _ = writeln!(
+                                self.buf,
+                                "{} {i} {v} {:08x}",
+                                self.attacker,
+                                checkpoint_line_checksum(self.hash, self.attacker, i, v)
+                            );
                             self.pending += 1;
                             if self.pending >= 256 {
                                 self.flush();
@@ -3080,6 +3289,7 @@ fn perpetual_dtm_filtered(
                                 .expect("open checkpoint file")
                         }),
                         attacker,
+                        hash: ckpt_hash,
                         buf: String::new(),
                         pending: 0,
                     };
@@ -3518,21 +3728,40 @@ fn exact_dtm_from(
 /// perpetual computation (see tests/exact_dtm.rs), and it is
 /// what makes the result exact rather than an upper bound.
 pub fn exact_dtm_all(solution: &Solution) -> Vec<i16> {
+    let ckpt = std::env::var_os("SH33_PERP_CHECKPOINT").map(std::path::PathBuf::from);
+    exact_dtm_all_with_checkpoint(solution, ckpt.as_deref())
+}
+
+/// Like `exact_dtm_all`, but the round-1 checkpoint path is
+/// explicit instead of read from `SH33_PERP_CHECKPOINT` (the
+/// test seam; see `perpetual_dtm_with_checkpoint`). Later
+/// worklist/legacy rounds never touch the checkpoint.
+pub fn exact_dtm_all_with_checkpoint(
+    solution: &Solution,
+    checkpoint: Option<&std::path::Path>,
+) -> Vec<i16> {
     if std::env::var_os("SH33_EXACT_DTM_NO_WORKLIST").is_some() {
-        return exact_dtm_all_legacy(solution);
+        return exact_dtm_all_legacy(solution, checkpoint);
     }
-    exact_dtm_all_worklist(solution)
+    exact_dtm_all_worklist(solution, checkpoint)
 }
 
 /// Legacy joint iteration: full F + full G every round until the
 /// mate entries stop changing. Kept verbatim behind
 /// `SH33_EXACT_DTM_NO_WORKLIST` for same-binary A/B and rollback.
-fn exact_dtm_all_legacy(solution: &Solution) -> Vec<i16> {
+fn exact_dtm_all_legacy(
+    solution: &Solution,
+    checkpoint: Option<&std::path::Path>,
+) -> Vec<i16> {
     let mut mate: Option<Vec<i16>> = None;
     let mut round = 0;
     loop {
         round += 1;
-        let pdtm = perpetual_dtm_with_mate_dtm(solution, mate.as_deref());
+        let pdtm = perpetual_dtm_with_mate_dtm_checkpoint(
+            solution,
+            mate.as_deref(),
+            if mate.is_none() { checkpoint } else { None },
+        );
         let exact = exact_dtm(solution, &pdtm);
         if let Some(prev) = &mate {
             let changed = prev.iter().zip(&exact).filter(|(a, b)| a != b).count();
@@ -3564,9 +3793,12 @@ fn exact_dtm_all_legacy(solution: &Solution) -> Vec<i16> {
 /// perpetual-win shortening) leaves mate entries unchanged under
 /// G; seeds with no mate decrease leave the next F input
 /// unchanged. All three are the legacy fixed point.
-fn exact_dtm_all_worklist(solution: &Solution) -> Vec<i16> {
+fn exact_dtm_all_worklist(
+    solution: &Solution,
+    checkpoint: Option<&std::path::Path>,
+) -> Vec<i16> {
     let n = solution.len();
-    let mut pdtm = perpetual_dtm_with_mate_dtm(solution, None);
+    let mut pdtm = perpetual_dtm_with_mate_dtm_checkpoint(solution, None, checkpoint);
     let mut exact = exact_dtm(solution, &pdtm);
     let mut changed = vec![0u64; n.div_ceil(64)];
     let mut any_changed = false;
@@ -3584,7 +3816,7 @@ fn exact_dtm_all_worklist(solution: &Solution) -> Vec<i16> {
         }
         batches += 1;
         let (updates, stats) =
-            perpetual_dtm_filtered(solution, Some(&exact), Some(&changed));
+            perpetual_dtm_filtered(solution, Some(&exact), Some(&changed), None);
         total.seeds += stats.seeds;
         total.affected += stats.affected;
         total.residual += stats.residual;
@@ -4361,8 +4593,8 @@ mod tests {
         // equal full F while non-computed roots keep round-1 pdtm.
         for name in ["SSPP", "SSSP"] {
             let sol = solve(material_from_str(name).unwrap());
-            let worklist = exact_dtm_all_worklist(&sol);
-            let legacy = exact_dtm_all_legacy(&sol);
+            let worklist = exact_dtm_all_worklist(&sol, None);
+            let legacy = exact_dtm_all_legacy(&sol, None);
             assert_eq!(worklist, legacy, "{name} worklist != legacy");
             // Filtered F unit check with the round-1 changed mask.
             let pdtm1 = perpetual_dtm(&sol);
@@ -4375,7 +4607,7 @@ mod tests {
             }
             let full = perpetual_dtm_with_mate_dtm(&sol, Some(&exact1));
             let (sparse, stats) =
-                perpetual_dtm_filtered(&sol, Some(&exact1), Some(&changed));
+                perpetual_dtm_filtered(&sol, Some(&exact1), Some(&changed), None);
             let mut merged = pdtm1.clone();
             for (i, v) in &sparse {
                 merged[*i] = *v;
@@ -4385,6 +4617,59 @@ mod tests {
                 "{name} filtered roots {}/{} affected {}/{}",
                 stats.roots_computed, stats.roots_total, stats.affected, stats.residual
             );
+        }
+    }
+
+    #[test]
+    fn checkpoint_load_rejects_forged_lines() {
+        // Lines with a *correct* checksum but semantically invalid
+        // content must still invalidate the whole file: range,
+        // parity, attacker and duplicate checks are not subsumed
+        // by the checksum. GGGG: 10,584 positions (all-4piece.log).
+        let sol = solve(material_from_str("GGGG").unwrap());
+        assert_eq!(sol.len(), 10_584);
+        let hash = checkpoint_input_hash(&sol);
+        let header = checkpoint_header(&sol, hash);
+        let root = (0..sol.len()).find(|&i| sol.perpetual[i] != 0).unwrap();
+        let pos = Position::from_key(sol.keys[root]);
+        let attacker = if sol.perpetual[root] == 1 {
+            pos.turn
+        } else {
+            1 - pos.turn
+        };
+        let good_v = if sol.perpetual[root] == 1 { 1 } else { 2 };
+        let line = |a: u8, i: usize, v: i32| {
+            format!("{a} {i} {v} {:08x}\n", checkpoint_line_checksum(hash, a, i, v))
+        };
+        let cases: [(&str, String); 5] = [
+            ("valid", line(attacker, root, good_v)),
+            ("range", line(attacker, sol.len(), good_v)),
+            ("parity", line(attacker, root, good_v + 1)),
+            ("attacker", line(1 - attacker, root, good_v)),
+            (
+                "dup",
+                format!("{}{}", line(attacker, root, good_v), line(attacker, root, good_v)),
+            ),
+        ];
+        for (tag, body) in cases {
+            let path = std::env::temp_dir().join(format!(
+                "shogi33-ckpt-unit-{}-{tag}.ckpt",
+                std::process::id()
+            ));
+            std::fs::write(&path, format!("{header}\n{body}")).unwrap();
+            let (_, done) = load_checkpoint(&sol, &path);
+            if tag == "valid" {
+                assert_eq!(done.get(&(attacker, root)), Some(&good_v));
+            } else {
+                assert!(done.is_empty(), "{tag}: forged line adopted");
+            }
+            // Clean the file and any .stale-* sibling.
+            let prefix = path.file_name().unwrap().to_string_lossy().into_owned();
+            for e in std::fs::read_dir(path.parent().unwrap()).unwrap().flatten() {
+                if e.file_name().to_string_lossy().starts_with(&prefix) {
+                    std::fs::remove_file(e.path()).ok();
+                }
+            }
         }
     }
 

@@ -1,4 +1,4 @@
-use crate::Solution;
+use crate::{Solution, MATERIAL_CAPS};
 
 impl Solution {
     /// Save the tablebase in the compact distribution format
@@ -235,9 +235,31 @@ impl Solution {
         if buf.len() < 24 || (&buf[..8] != b"SH33C003" && &buf[..8] != b"SH33C004") {
             return Err(bad());
         }
+        let is_v4 = &buf[..8] == b"SH33C004";
         let mut material = [0u8; 7];
         material.copy_from_slice(&buf[8..15]);
+        // Header invariants the writer guarantees (and the test-side
+        // raw parser in tests/oracle_v4.rs already asserts): zero pad,
+        // material within the real piece caps. Rejecting here keeps a
+        // corrupt/forged file from silently feeding hardest-tb, probe
+        // and upgrade-tb with plausible-looking wrong values.
+        if buf[15] != 0
+            || material
+                .iter()
+                .zip(MATERIAL_CAPS.iter())
+                .any(|(&count, &cap)| count > cap)
+        {
+            return Err(bad());
+        }
         let n = u64::from_le_bytes(buf[16..24].try_into().map_err(|_| bad())?) as usize;
+        // Every position needs at least one key-delta byte and one
+        // code byte, so a count larger than half the payload is
+        // impossible. Checking before allocating keeps a forged
+        // header from forcing a huge Vec::with_capacity (abort under
+        // panic=abort) instead of a clean InvalidData error.
+        if n > (buf.len() - 24) / 2 {
+            return Err(bad());
+        }
         let mut cursor = 24usize;
         let mut read_varint = |cursor: &mut usize| -> std::io::Result<u128> {
             let mut v: u128 = 0;
@@ -245,8 +267,19 @@ impl Solution {
             loop {
                 let b = *buf.get(*cursor).ok_or_else(bad)?;
                 *cursor += 1;
+                // Minimal LEB128 only (the writer never pads): a final
+                // zero group after a continuation byte, or bits that
+                // would overflow u128 at the last shift, are corrupt.
+                // Without this, distinct byte strings alias one value
+                // and high bits are silently dropped.
+                if shift == 126 && b & 0x7c != 0 {
+                    return Err(bad());
+                }
                 v |= ((b & 0x7f) as u128) << shift;
                 if b & 0x80 == 0 {
+                    if shift > 0 && b & 0x7f == 0 {
+                        return Err(bad());
+                    }
                     return Ok(v);
                 }
                 shift += 7;
@@ -257,8 +290,17 @@ impl Solution {
         };
         let mut keys = Vec::with_capacity(n);
         let mut prev: u128 = 0;
-        for _ in 0..n {
-            prev += read_varint(&mut cursor)?;
+        for i in 0..n {
+            let delta = read_varint(&mut cursor)?;
+            // Keys are strictly increasing (sorted, unique) and fit
+            // the 97-bit packed layout (board 54 + hands 42 + turn 1).
+            if (i > 0 && delta == 0) || delta >= (1u128 << 97) {
+                return Err(bad());
+            }
+            prev = prev.checked_add(delta).ok_or_else(bad)?;
+            if prev >= (1u128 << 97) {
+                return Err(bad());
+            }
             keys.push(prev);
         }
         let mut value = Vec::with_capacity(n);
@@ -272,6 +314,10 @@ impl Solution {
                     dtm.push(-1);
                     perpetual.push(0);
                 }
+                // Codes 1/2 are the v3 perpetual markers; v4 folds
+                // perpetual positions into exact-DTM codes, so their
+                // presence in a v4 file is corruption, not a draw.
+                1 | 2 if is_v4 => return Err(bad()),
                 1 => {
                     value.push(0);
                     dtm.push(-1);
@@ -284,6 +330,11 @@ impl Solution {
                 }
                 _ => {
                     let d = code - 3;
+                    // DTM is stored as i16; reject instead of the
+                    // silent truncation `d as i16` used to perform.
+                    if d > i16::MAX as u128 {
+                        return Err(bad());
+                    }
                     value.push(if d % 2 == 1 { 1 } else { -1 });
                     dtm.push(d as i16);
                     perpetual.push(0);

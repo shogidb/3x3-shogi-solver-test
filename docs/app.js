@@ -502,9 +502,9 @@ if (typeof document !== "undefined") {
     if (document.activeElement !== $("sfen") || $("sfen").value === lastRenderedSfen)
       $("sfen").value = sfen;
     lastRenderedSfen = sfen;
-    // replaceState: no history entry (and no hashchange) per move.
+    // replaceState: no history entry per move; position in ?sfen= query.
     // (`history` in this scope is the play-history array, not window.history.)
-    try { window.history.replaceState(null, "", "#" + encodeURIComponent(sfen)); } catch { /* file:// etc. */ }
+    try { window.history.replaceState(null, "", "?sfen=" + encodeURIComponent(sfen).replace(/%20/g, "+")); } catch { /* file:// etc. */ }
     const sig = signatureOf(current);
     if (loadError) showBanner("tablebase load failed: " + loadError, true);
     else if (!AVAILABLE.has(sig))
@@ -666,7 +666,7 @@ if (typeof document !== "undefined") {
     for (const e of entries) {
       const li = document.createElement("li");
       const head = document.createElement("a");
-      head.href = "#" + encodeURIComponent(e.first.sfens[0]);
+      head.href = "?sfen=" + encodeURIComponent(e.first.sfens[0]).replace(/%20/g, "+");
       head.textContent = e.sig;
       li.appendChild(head);
       li.appendChild(document.createTextNode(
@@ -686,7 +686,7 @@ if (typeof document !== "undefined") {
           for (const sfen of tier.sfens) {
             const sli = document.createElement("li");
             const a = document.createElement("a");
-            a.href = "#" + encodeURIComponent(sfen);
+            a.href = "?sfen=" + encodeURIComponent(sfen).replace(/%20/g, "+");
             const code = document.createElement("code");
             code.textContent = sfen;
             a.appendChild(code);
@@ -761,8 +761,9 @@ if (typeof document !== "undefined") {
     $("hardest-retry").onclick = () => renderHardest();
     $("retry").onclick = () => render();
     renderHardest();
-    if (location.hash.length > 1) {
-      try { current = parseSfen(decodeURIComponent(location.hash.slice(1))); } catch { /* keep default */ }
+    const qSfen = new URLSearchParams(location.search).get("sfen");
+    if (qSfen) {
+      try { current = parseSfen(qSfen); } catch { /* keep default */ }
     }
     const loadFromInput = () => {
       try {
@@ -779,17 +780,18 @@ if (typeof document !== "undefined") {
     $("sfen").addEventListener("keydown", (e) => {
       if (e.key === "Enter") loadFromInput();
     });
-    window.addEventListener("hashchange", () => {
-      if (location.hash.length > 1) {
+    window.addEventListener("popstate", () => {
+      const q = new URLSearchParams(location.search).get("sfen");
+      if (q) {
         try {
-          const next = parseSfen(decodeURIComponent(location.hash.slice(1)));
+          const next = parseSfen(q);
           if (toSfen(next) !== toSfen(current)) {
             current = next;
             history.length = 0;
             gameResult = null;
             render();
           }
-        } catch { /* ignore bad hash */ }
+        } catch { /* ignore bad query */ }
       }
     });
     $("back").onclick = () => {

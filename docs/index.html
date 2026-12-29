@@ -5,40 +5,44 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>3x3 shogi strong solving</title>
 <style>
-  body { font-family: sans-serif; margin: 1rem; line-height: 1.5; }
-  #board { display: grid; grid-template-columns: repeat(3, 4rem); gap: 2px; margin: 1rem 0; }
-  .square { width: 4rem; height: 4rem; background: #f0d9a8; display: flex;
+  body { font-family: sans-serif; margin: 1rem auto; padding: 0 1rem;
+         max-width: 62rem; line-height: 1.5; }
+  h1 { font-size: 1.4rem; margin: 0 0 0.2rem; }
+  #status { margin: 0 0 0.6rem; color: #555; }
+  #banner { background: #fdf3d7; border: 1px solid #d9b64a;
+            padding: 0.4rem 0.6rem; margin: 0.6rem 0; }
+  #board { display: grid; grid-template-columns: repeat(3, min(4rem, 26vw));
+           gap: 2px; margin: 0.6rem 0; }
+  .square { aspect-ratio: 1; background: #f0d9a8; display: flex;
             align-items: center; justify-content: center; font-size: 2rem; }
   .gote { transform: rotate(180deg); display: inline-block; }
   .promoted { color: #b00; }
-  #outcome { font-size: 1.3rem; font-weight: bold; margin: 0.5rem 0; }
-  #moves { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 1rem 0; }
+  #hands { margin: 0.3rem 0; }
+  #outcome { font-size: 1.3rem; font-weight: bold; margin: 0.3rem 0; }
+  #moves { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.6rem 0; }
   #moves button { padding: 0.4rem 0.6rem; cursor: pointer; }
   #moves button.optimal { outline: 3px solid #2a7; font-weight: bold; }
   #moves button.illegal { color: #999; text-decoration: line-through; cursor: not-allowed; }
-  input#sfen { width: 22rem; font-family: monospace; }
-  #hardest-list-4, #hardest-list-5, #hardest-list-6 { columns: 2; font-size: 0.9rem; }
+  input#sfen { width: min(22rem, 90vw); font-family: monospace; }
+  .hardest-list { display: grid; gap: 0.2rem 1rem; padding-left: 0;
+                  grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+                  font-size: 0.9rem; list-style: none; }
+  .hardest-list > li { border-top: 1px solid #ddd; padding: 0.25rem 0; }
+  .hardest-list details { display: inline-block; margin-left: 0.4rem; }
+  .hardest-list details[open] { display: block; margin-left: 0; }
+  .hardest-list details ul { padding-left: 1rem; margin: 0.2rem 0; }
+  #hardest-count { color: #555; margin-left: 0.5rem; }
+  details.about { margin-top: 1.5rem; }
 </style>
 </head>
 <body>
 <h1>3x3 shogi strong solving</h1>
-<p>Exact results by retrograde analysis for every position (board plus
-hands) of every 4-piece and 5-piece material signature
-(196 + 402 signatures; 6-piece results below): outcome,
-distance to the end of the game \(d\) in plies (including wins by forced continuous-check repetition), and optimal moves.
-Continuous-check repetition is an illegal move: if a move would
-complete it given the play history, it is shown as illegal and cannot
-be played. Click a legal move to go to the resulting position.
-Optimal moves are outlined
-in green. Enter any position with 4 or 5 non-king pieces; its tablebase
-(zstd-compressed, a few MB) is loaded on demand per signature.
-Tablebases are also distributed via GitHub Releases
-(<code>tb-4piece</code>, <code>tb-5piece</code>). The board alone has
-\(29^9 \approx 1.45 \times 10^{13}\) configurations.</p>
-<p id="status">Loading…</p>
+<p id="status" aria-live="polite">Loading…</p>
 <div id="board"></div>
 <p id="hands"></p>
 <p id="outcome"></p>
+<p id="banner" hidden><span id="banner-text"></span>
+  <button id="retry" hidden>Retry</button></p>
 <div id="moves"></div>
 <p>
   <input id="sfen" aria-label="SFEN">
@@ -47,23 +51,40 @@ Tablebases are also distributed via GitHub Releases
   <button id="reset">Reset to example</button>
   <button id="mirror">Mirror left-right (左右反転)</button>
 </p>
+<h2>Hardest position of every signature</h2>
+<p>For each material signature, the sente-to-move position with the
+longest forced win (all positions tied for 1st, then 2nd), sorted by
+distance to the end in plies, descending. Filter by signature
+(e.g. <code>RB</code> or <code>SSSPP</code>; letter order does not matter):</p>
+<p><input id="hardest-filter" aria-label="Filter signatures" placeholder="filter signatures"><span id="hardest-count"></span></p>
+<p id="hardest-error" hidden><span id="hardest-error-text"></span>
+  <button id="hardest-retry">Retry</button></p>
+<details id="hardest-4"><summary>4-piece signatures (196)</summary>
+<ul class="hardest-list" id="hardest-list-4"></ul></details>
+<details id="hardest-5"><summary>5-piece signatures (402)</summary>
+<ul class="hardest-list" id="hardest-list-5"></ul></details>
+<details id="hardest-6"><summary>6-piece signatures (729 solved; hardest list 728, RBSNLP pending)</summary>
+<ul class="hardest-list" id="hardest-list-6"></ul></details>
+<details class="about"><summary>About</summary>
+<p>Exact results by retrograde analysis for every position (board plus
+hands) of every 4-piece and 5-piece material signature
+(196 + 402 signatures; 6-piece results below): outcome,
+distance to the end of the game in plies, and optimal moves.
+Continuous-check repetition is an illegal move: if a move would
+complete it given the play history, it is shown as illegal and cannot
+be played. Click a legal move to go to the resulting position.
+Optimal moves are outlined in green. Enter any position with 4 or 5
+non-king pieces; its tablebase (zstd-compressed, a few MB) is loaded
+on demand per signature. Tablebases are also distributed via GitHub
+Releases (<code>tb-4piece</code>, <code>tb-5piece</code>). The board
+alone has 29<sup>9</sup> ≈ 1.45×10<sup>13</sup> configurations.</p>
 <p>Position notation is 3x3 SFEN: ranks separated by <code>/</code>,
 sente uppercase, gote lowercase, <code>+</code> for promoted pieces,
 then turn <code>b</code>/<code>w</code>, then hands.
 Example: <code>2k/3/K2 b SPsp</code> (the silver+pawn initial position) is a sente win in 27 plies.</p>
-<h2>Hardest position of every signature</h2>
-<p>Each material signature is a different game; for 1326 signatures
-(196 four-piece + 402 five-piece + 728 of 729 six-piece; the
-RBSNLP hardest entry follows its exact-DTM conversion), the sente-to-move
-position with the longest forced win, sorted by distance to the end.
-Filter by signature (e.g. <code>RB</code> or <code>SSSPP</code>):</p>
-<p><input id="hardest-filter" aria-label="Filter signatures" placeholder="filter signatures"></p>
-<details id="hardest-4"><summary>4-piece signatures (196)</summary>
-<ul id="hardest-list-4"></ul></details>
-<details id="hardest-5"><summary>5-piece signatures (402)</summary>
-<ul id="hardest-list-5"></ul></details>
-<details id="hardest-6"><summary>6-piece signatures (729 solved; hardest list 728, RBSNLP pending)</summary>
-<ul id="hardest-list-6"></ul></details>
+<p>Each material signature is a different game; the hardest list above
+covers 1326 signatures (196 four-piece + 402 five-piece + 728 of 729
+six-piece; the RBSNLP hardest entry follows its exact-DTM conversion).</p>
 <p>6-piece tablebases are not yet downloadable in this UI: the raw
 tablebases total ~55 GB (zstd ~5-6 GB estimated), far beyond the 1 GB
 GitHub Pages site limit that already holds the 4- and 5-piece tables
@@ -81,9 +102,11 @@ group. The SSPP (silver+pawn) subspace above has max distance to mate
 49 plies; larger signatures go far beyond it.</p>
 <ul>
 <li>4 pieces: <strong>196/196 signatures complete</strong>,
-128,783,909 canonical positions, max DTM 62 plies (SSSP).</li>
+128,783,909 canonical positions, max mate DTM 62 plies (SSSP);
+exact distance to the end reaches 67 plies (BGSP, see hardest list).</li>
 <li>5 pieces: <strong>402/402 signatures complete</strong>,
-2,049,352,625 canonical positions, max DTM 94 plies (SSSPP).</li>
+2,049,352,625 canonical positions, max mate DTM 94 plies (SSSPP);
+exact distance to the end reaches 101 plies (RRGPP, see hardest list).</li>
 <li>6 pieces: <strong>729/729 signatures solved</strong>,
 22,528,366,025 canonical positions, max mate DTM 121 plies (SSNNLP;
 exact continuous-check DTM conversion in progress).</li>
@@ -91,16 +114,8 @@ exact continuous-check DTM conversion in progress).</li>
 <p>Per-signature results are in the repository
 (<code>results/all-4piece.log</code>, <code>results/all-5piece.log</code>,
 <code>results/all-6piece.log</code>).</p>
-<script>
-  MathJax = {
-    tex: { inlineMath: [["\\(", "\\)"]] },
-    output: { fontExtensions: ["mathjax-euler"] }
-  };
-</script>
-<script async src="https://cdn.jsdelivr.net/npm/mathjax@4.1.3/tex-chtml.js"></script>
+</details>
 <script src="fzstd.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
-
-<!-- redeploy -->

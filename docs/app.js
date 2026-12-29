@@ -472,8 +472,11 @@ if (typeof document !== "undefined") {
 
   const $ = (id) => document.getElementById(id);
 
+  // Short outcome label. When no result is available (tablebase still
+  // loading, or signature not in this UI) this stays terse; the reason
+  // is shown once in the banner/status, not repeated on every move.
   function outcomeText(pos, result) {
-    if (!result) return AVAILABLE.has(signatureOf(pos)) ? "loading tablebase…" : `signature ${signatureOf(pos) || "(none)"} not available in this UI yet (4- and 5-piece signatures are; see sweep results below)`;
+    if (!result) return AVAILABLE.has(signatureOf(pos)) ? "loading tablebase…" : "—";
     if (result.outcome === "draw") return "draw (repetition)";
     if (result.outcome === "perpetual-win" || result.outcome === "perpetual-loss") {
       // Legacy tablebase without DTM for these positions; current
@@ -485,9 +488,28 @@ if (typeof document !== "undefined") {
     return `${winner === SENTE ? "sente" : "gote"} wins in ${result.dtm} plies`;
   }
 
+  let loadError = null; // tablebase fetch/decode error message, if any
+  function showBanner(text, retry) {
+    $("banner").hidden = !text;
+    $("banner-text").textContent = text || "";
+    $("retry").hidden = !retry;
+  }
+
+  let lastRenderedSfen = null;
   function renderNow() {
-    $("sfen").value = toSfen(current);
-    location.hash = encodeURIComponent(toSfen(current));
+    const sfen = toSfen(current);
+    // Do not clobber SFEN the user is typing while a tablebase loads.
+    if (document.activeElement !== $("sfen") || $("sfen").value === lastRenderedSfen)
+      $("sfen").value = sfen;
+    lastRenderedSfen = sfen;
+    // replaceState: no history entry (and no hashchange) per move.
+    // (`history` in this scope is the play-history array, not window.history.)
+    try { window.history.replaceState(null, "", "#" + encodeURIComponent(sfen)); } catch { /* file:// etc. */ }
+    const sig = signatureOf(current);
+    if (loadError) showBanner("tablebase load failed: " + loadError, true);
+    else if (!AVAILABLE.has(sig))
+      showBanner(`signature ${sig || "(none)"} is not available in this UI yet (all 4- and 5-piece signatures are; see About below)`, false);
+    else showBanner(null, false);
     const board = $("board");
     board.innerHTML = "";
     current.board.forEach((c) => {
@@ -517,14 +539,8 @@ if (typeof document !== "undefined") {
     $("outcome").textContent = gameResult
       ? (gameResult.draw
           ? "draw (repetition)"
-          : `${gameResult.winner === SENTE ? "sente" : "gote"} wins (continuous-check repetition)`)
+          : `${gameResult.winner === SENTE ? "sente" : "gote"} wins`)
       : outcomeText(current, result);
-    if (!gameResult && result && result.dtm !== null && window.MathJax && MathJax.typesetPromise) {
-      const span = document.createElement("span");
-      span.textContent = ` \\(d = ${result.dtm}\\)`;
-      $("outcome").appendChild(span);
-      MathJax.typesetPromise([span]).catch(() => {});
-    }
     const movesDiv = $("moves");
     movesDiv.innerHTML = "";
     const positions = [...history.map((h) => h.pos), current];
@@ -538,7 +554,7 @@ if (typeof document !== "undefined") {
         btn.disabled = true;
         btn.className = "illegal";
       } else if (rep === "win") {
-        btn.textContent = `${moveToUsi(mv)} → ${current.turn === SENTE ? "sente" : "gote"} wins (continuous-check repetition)`;
+        btn.textContent = `${moveToUsi(mv)} → ${current.turn === SENTE ? "sente" : "gote"} wins`;
         btn.className = "optimal";
         btn.onclick = () => {
           history.push({ pos: current, gameResult });
@@ -555,7 +571,9 @@ if (typeof document !== "undefined") {
           render();
         };
       } else {
-        btn.textContent = `${moveToUsi(mv)} → ${outcomeText(next, nextResult)}`;
+        btn.textContent = nextResult
+          ? `${moveToUsi(mv)} → ${outcomeText(next, nextResult)}`
+          : moveToUsi(mv);
         if (!gameResult && result && nextResult) {
           const optimal =
             (result.outcome === "win" && nextResult.outcome === "loss" && nextResult.dtm === result.dtm - 1) ||
@@ -581,6 +599,8 @@ if (typeof document !== "undefined") {
   async function render() {
     const token = ++renderToken;
     const sig = signatureOf(current);
+    loadError = null;
+    renderNow(); // board first; outcome fills in when the table arrives
     if (AVAILABLE.has(sig) && !tables.has(sig)) {
       $("status").textContent = `Loading ${sig} tablebase…`;
       try {
@@ -591,94 +611,132 @@ if (typeof document !== "undefined") {
               (total ? ` / ${(total / 1048576).toFixed(1)}` : "") + " MB";
         });
         if (token !== renderToken) return;
-        $("status").textContent = `loaded ${n.toLocaleString()} canonical ${sig} positions`;
+        $("status").textContent = `${sig}: ${n.toLocaleString()} canonical positions`;
       } catch (e) {
         if (token !== renderToken) return;
-        $("status").textContent = "tablebase load failed: " + e.message;
+        loadError = e.message;
+        $("status").textContent = `${sig} tablebase failed to load`;
       }
     } else if (tables.has(sig)) {
       $("status").textContent = `${sig}: ${tables.get(sig).size.toLocaleString()} canonical positions`;
     } else {
-      $("status").textContent = `signature ${sig || "(none)"} not available in this UI yet (all 4- and 5-piece signatures are)`;
+      $("status").textContent = `signature ${sig || "(none)"} not available in this UI yet`;
     }
     renderNow();
   }
 
 
+  // Hardest list: fetch once, build each size section lazily on first
+  // open (or on first filter input). Entries keep the file order
+  // (4/5/6-piece, longest plies descending), with all 1st- and
+  // 2nd-place ties; tie SFEN lists build on first expand.
+  let hardestData = null;
+  const hardestBuilt = new Set();
+  const SIG_LETTERS = "RBGSNLP"; // canonical signature letter order
+  const normalizeSigQuery = (q) =>
+    [...q.toUpperCase()].filter((c) => SIG_LETTERS.includes(c))
+      .sort((a, b) => SIG_LETTERS.indexOf(a) - SIG_LETTERS.indexOf(b)).join("");
+
+  function buildHardestSection(size) {
+    if (!hardestData || hardestBuilt.has(size)) return;
+    hardestBuilt.add(size);
+    const ul = $("hardest-list-" + size);
+    for (const e of hardestData[size] || []) {
+      const li = document.createElement("li");
+      const head = document.createElement("a");
+      head.href = "#" + encodeURIComponent(e.first.sfens[0]);
+      head.textContent = e.sig;
+      li.appendChild(head);
+      li.appendChild(document.createTextNode(
+        ` ${e.first.dtm} plies` +
+        (e.max_dtm !== e.first.dtm ? ` (max DTM ${e.max_dtm})` : "") +
+        (e.v4 === false ? " (mate DTM; exact-DTM conversion pending)" : "")));
+      for (const [label, tier] of [["1st", e.first], ["2nd", e.second]]) {
+        if (!tier || tier.dtm === null) continue;
+        const det = document.createElement("details");
+        const sum = document.createElement("summary");
+        sum.textContent = `${label}: ${tier.dtm} plies \u00d7 ${tier.sfens.length}`;
+        det.appendChild(sum);
+        const sub = document.createElement("ul");
+        det.addEventListener("toggle", () => {
+          if (!det.open || sub.childElementCount) return;
+          for (const sfen of tier.sfens) {
+            const sli = document.createElement("li");
+            const a = document.createElement("a");
+            a.href = "#" + encodeURIComponent(sfen);
+            const code = document.createElement("code");
+            code.textContent = sfen;
+            a.appendChild(code);
+            sli.appendChild(a);
+            sub.appendChild(sli);
+          }
+        });
+        det.appendChild(sub);
+        li.appendChild(det);
+      }
+      li.dataset.sig = e.sig;
+      ul.appendChild(li);
+    }
+  }
+
+  function applyHardestFilter() {
+    const q = normalizeSigQuery($("hardest-filter").value);
+    if (!hardestData) { $("hardest-count").textContent = ""; return; }
+    if (q) for (const size of ["4", "5", "6"]) { buildHardestSection(size); $("hardest-" + size).open = true; }
+    let matches = 0, total = 0;
+    for (const size of ["4", "5", "6"]) {
+      for (const e of hardestData[size] || []) {
+        total++;
+        if (!q || e.sig.includes(q)) matches++;
+      }
+      for (const li of $("hardest-list-" + size).children)
+        li.style.display = !q || li.dataset.sig.includes(q) ? "" : "none";
+    }
+    $("hardest-count").textContent = q
+      ? `${matches} of ${total} signatures match ${q}`
+      : `${total} signatures`;
+  }
+
   async function renderHardest() {
     try {
       const res = await fetch("hardest.json");
-      if (!res.ok) throw new Error("hardest.json fetch failed");
-      const data = await res.json();
-      const items = [];
-      for (const size of ["4", "5", "6"]) {
-        const ul = $("hardest-list-" + size);
-        for (const e of data[size] || []) {
-          const li = document.createElement("li");
-          const head = document.createElement("a");
-          head.href = "#" + encodeURIComponent(e.first.sfens[0]);
-          head.textContent = e.sig;
-          li.appendChild(head);
-          li.appendChild(document.createTextNode(
-            ` ${e.first.dtm} plies` +
-            (e.max_dtm !== e.first.dtm ? ` (max DTM ${e.max_dtm})` : "") +
-            (e.v4 === false ? " (mate DTM; exact-DTM conversion pending)" : "")));
-          // All positions tied for 1st, then 2nd (distinct DTM).
-          for (const [label, tier] of [["1st", e.first], ["2nd", e.second]]) {
-            if (!tier || tier.dtm === null) continue;
-            const det = document.createElement("details");
-            const sum = document.createElement("summary");
-            sum.textContent = `${label}: ${tier.dtm} plies × ${tier.sfens.length}`;
-            det.appendChild(sum);
-            const sub = document.createElement("ul");
-            det.addEventListener("toggle", () => {
-              if (!det.open || sub.childElementCount) return;
-              for (const sfen of tier.sfens) {
-              const sli = document.createElement("li");
-              const a = document.createElement("a");
-              a.href = "#" + encodeURIComponent(sfen);
-              const code = document.createElement("code");
-              code.textContent = sfen;
-              a.appendChild(code);
-              sli.appendChild(a);
-              sub.appendChild(sli);
-              }
-            }, { once: false });
-            det.appendChild(sub);
-            li.appendChild(det);
-          }
-          li.dataset.sig = e.sig;
-          ul.appendChild(li);
-          items.push(li);
-        }
-      }
-      $("hardest-filter").addEventListener("input", (e) => {
-        const q = e.target.value.trim().toUpperCase();
-        for (const li of items)
-          li.style.display = !q || li.dataset.sig.includes(q) ? "" : "none";
-        if (q) { $("hardest-6").open = true; $("hardest-5").open = true; $("hardest-4").open = true; }
-      });
+      if (!res.ok) throw new Error(`hardest.json fetch failed (HTTP ${res.status})`);
+      hardestData = await res.json();
+      $("hardest-error").hidden = true;
+      for (const size of ["4", "5", "6"])
+        if ($("hardest-" + size).open) buildHardestSection(size);
+      applyHardestFilter();
     } catch (e) {
-      $("hardest-5").querySelector("summary").textContent =
-        "hardest list failed to load: " + e.message;
+      $("hardest-error-text").textContent = "hardest list failed to load: " + e.message;
+      $("hardest-error").hidden = false;
     }
   }
 
   window.addEventListener("DOMContentLoaded", async () => {
+    for (const size of ["4", "5", "6"])
+      $("hardest-" + size).addEventListener("toggle", (e) => { if (e.target.open) buildHardestSection(size); });
+    $("hardest-filter").addEventListener("input", applyHardestFilter);
+    $("hardest-retry").onclick = () => renderHardest();
+    $("retry").onclick = () => render();
     renderHardest();
     if (location.hash.length > 1) {
       try { current = parseSfen(decodeURIComponent(location.hash.slice(1))); } catch { /* keep default */ }
     }
-    $("load").onclick = () => {
+    const loadFromInput = () => {
       try {
         current = parseSfen($("sfen").value);
         history.length = 0;
         gameResult = null;
+        $("sfen").blur();
         render();
       } catch (e) {
         $("outcome").textContent = "position notation error: " + e.message;
       }
     };
+    $("load").onclick = loadFromInput;
+    $("sfen").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") loadFromInput();
+    });
     window.addEventListener("hashchange", () => {
       if (location.hash.length > 1) {
         try {

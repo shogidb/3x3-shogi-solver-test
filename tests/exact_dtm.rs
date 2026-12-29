@@ -318,3 +318,152 @@ fn brute_history_value_sspp_shortcut_root() {
         assert_eq!(v, want, "depth {depth}");
     }
 }
+
+/// Production-path fixed point beyond SSPP: exact_dtm_all output
+/// must (a) satisfy mate-recurrence equality, (b) satisfy the
+/// perpetual fresh-value inequalities (equality need not hold:
+/// history shortening, cf. oracle_v4 GGGG Loss(18) example), and
+/// (c) be a true fixed point under re-entry -- one more
+/// perpetual_dtm_with_mate_dtm + exact_dtm round changes nothing.
+/// (c) is the assertion the skip-confirmation-round optimisation
+/// in exact_dtm_all rests on (mate entries stable => perpetual
+/// entries stable); SSPP's 92 joint-shortened positions show the
+/// iteration is not vacuous in general. want_joint / want_shortened
+/// are regression pins measured on first run (None = print only,
+/// fill from --nocapture output at landing, never guess).
+fn assert_exact_dtm_all_fixed_point(
+    sig: &str,
+    want_positions: usize,
+    want_max: i16,
+    want_joint: Option<usize>,
+    want_shortened: Option<usize>,
+) {
+    let sol = solve(material_from_str(sig).unwrap());
+    assert_eq!(sol.len(), want_positions, "{sig} positions vs log");
+    let one_round = exact_dtm(&sol, &perpetual_dtm(&sol));
+    let all = exact_dtm_all(&sol);
+    assert_eq!(all.iter().max().copied(), Some(want_max), "{sig} max exact DTM");
+    // Joint iteration is monotone decreasing (draws stay -1).
+    let up = all.iter().zip(&one_round).position(|(a, b)| a > b);
+    assert!(up.is_none(), "{sig} joint iteration increased index {up:?}");
+    let joint_diffs = all.iter().zip(&one_round).filter(|(a, b)| a != b).count();
+    let shortened = (0..sol.len())
+        .filter(|&i| sol.value[i] != 0 && all[i] < sol.dtm[i])
+        .count();
+    eprintln!("{sig}: joint_diffs {joint_diffs} shortened_mate {shortened}");
+    if let Some(want) = want_joint {
+        assert_eq!(joint_diffs, want, "{sig} joint-shortened positions");
+    }
+    if let Some(want) = want_shortened {
+        assert_eq!(shortened, want, "{sig} shortened mate positions");
+    }
+    // (c) fixed-point re-entry: the confirmation round exact_dtm_all skips.
+    // perpetual_dtm_with_mate_dtm reads mate_dtm[i] only where
+    // value[i] != 0, so passing the full `all` array (perpetual
+    // entries included) is exactly the production convention.
+    let reentry = exact_dtm(&sol, &perpetual_dtm_with_mate_dtm(&sol, Some(&all)));
+    let diff = reentry.iter().zip(&all).position(|(a, b)| a != b);
+    assert!(
+        diff.is_none(),
+        "{sig} exact_dtm_all is not a fixed point, first diff {:?}",
+        diff.map(|i| (Position::from_key(sol.keys[i]).to_sfen(), reentry[i], all[i]))
+    );
+    // (a)+(b) recurrence census on the production array, forward moves
+    // (independent direction: legal_moves/apply/canonical_key).
+    let index: std::collections::HashMap<u128, usize> =
+        sol.keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+    for i in 0..sol.len() {
+        let pos = Position::from_key(sol.keys[i]);
+        let succ: Vec<(i8, i8, i16)> = legal_moves(&pos)
+            .iter()
+            .map(|&mv| {
+                let idx = index[&canonical_key(&apply(&pos, mv))];
+                (sol.value[idx], sol.perpetual[idx], all[idx])
+            })
+            .collect();
+        let losing = |&(v, p, _): &(i8, i8, i16)| v == -1 || (v == 0 && p == -1);
+        match (sol.value[i], sol.perpetual[i]) {
+            (1, _) => {
+                // Mate win: equality.
+                assert!(all[i] >= 1 && all[i] % 2 == 1 && all[i] <= sol.dtm[i],
+                        "{sig} mate-win bounds {}", pos.to_sfen());
+                let best = succ.iter().filter(|&s| losing(s)).map(|s| s.2).min()
+                    .expect("mate win has losing successor");
+                assert_eq!(all[i], best + 1, "{sig} mate-win recurrence {}", pos.to_sfen());
+            }
+            (-1, _) => {
+                // Mate loss: equality (terminal 0 included).
+                assert!(all[i] >= 0 && all[i] % 2 == 0 && all[i] <= sol.dtm[i],
+                        "{sig} mate-loss bounds {}", pos.to_sfen());
+                if sol.dtm[i] == 0 {
+                    assert_eq!(all[i], 0, "{sig} terminal loss");
+                } else {
+                    let worst = succ.iter().map(|s| s.2).max().unwrap();
+                    assert_eq!(all[i], worst + 1,
+                               "{sig} mate-loss recurrence {}", pos.to_sfen());
+                }
+            }
+            (0, 1) => {
+                // Perpetual win: inequalities only.
+                assert!(all[i] >= 1 && all[i] % 2 == 1, "{sig} pwin parity");
+                assert!(succ.iter().any(|s| losing(s)),
+                        "{sig} pwin w/o losing succ {}", pos.to_sfen());
+                assert!(succ.iter().filter(|&s| losing(s)).all(|s| s.2 >= all[i] - 1),
+                        "{sig} pwin has faster losing succ {}", pos.to_sfen());
+            }
+            (0, -1) => {
+                // Perpetual loss: inequalities only. >= 2: fresh
+                // position, defender moves first (has a move, else
+                // mate loss 0), so the earliest end is ply 2. If this
+                // fires on first run, investigate the position; do
+                // not relax to >= 0 without understanding whether
+                // classification or DTM is wrong.
+                assert!(all[i] >= 2 && all[i] % 2 == 0, "{sig} ploss parity/bound");
+                assert!(succ.iter().all(|s| s.0 == 1 || (s.0 == 0 && s.1 == 1)),
+                        "{sig} ploss with non-win succ {}", pos.to_sfen());
+                assert!(succ.iter().any(|s| s.2 >= all[i] - 1),
+                        "{sig} ploss with only faster win succ {}", pos.to_sfen());
+            }
+            _ => assert_eq!(all[i], -1, "{sig} genuine draw"),
+        }
+    }
+}
+
+#[test]
+fn exact_dtm_all_fixed_point_gggg_sssp_rrgn() {
+    // GGGG: shortened 0 (CLI-pinned, tests/cli.rs), so joint_diffs 0
+    // by construction; exercises the zero-shortening single-pass path
+    // (606a1b8). positions/max: results/all-4piece.log +
+    // docs/hardest.json (mate max 27 -> exact max 35).
+    assert_exact_dtm_all_fixed_point("GGGG", 10_584, 35, Some(0), Some(0));
+    // SSSP: mate max 62 (even, a loss) -> exact max 61, so shortening
+    // is provably >= 1. Pins measured 2026-12-29 first run.
+    assert_exact_dtm_all_fixed_point("SSSP", 405_222, 61, Some(35), Some(547));
+    // RRGN: mate max 36 -> exact max 66 (perpetual-dominated;
+    // hardest.json first.dtm 65 is sente-only, overall max 66).
+    assert_exact_dtm_all_fixed_point("RRGN", 392_671, 66, Some(215), Some(9));
+}
+
+#[test]
+#[ignore] // heavy tier: 1,250,695 pos; run explicitly in a light slot
+fn exact_dtm_all_fixed_point_bgsp() {
+    // BGSP: mate max 48, exact max 67, 4-piece hardest (2 first ties).
+    assert_exact_dtm_all_fixed_point("BGSP", 1_250_695, 67, Some(0), Some(21));
+}
+
+#[test]
+#[ignore] // heavy tier: 1,434,926 pos / 3,595,400 edges; explicit run
+fn predecessors_match_forward_generation_rbnp() {
+    // Interaction class not covered by RBGG (sliding, no N/L/P) +
+    // NNLP (drops/promotion, no R/B): sliding unmoves whose path is
+    // blocked by N/P, sliding capture of a promoted N/P (captured
+    // piece returns to hand unpromoted), and pawn-drop predecessors
+    // (nifu / uchifuzume filters in predecessors) in a space that
+    // also contains R/B. No 4-piece signature has R+B+N+L+P, so
+    // RBNP (log: 1,434,926 positions, 3,595,400 edges, mate max 44,
+    // solve 1.647s) is the cheapest single-signature interaction
+    // cover; RBLP (1,829,039 pos) is the lance analogue if a second
+    // heavy run is wanted. assert_predecessors_match_forward is the
+    // existing helper in this file (ae9f92a).
+    assert_predecessors_match_forward("RBNP", 1_434_926, 1);
+}

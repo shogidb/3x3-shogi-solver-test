@@ -10,7 +10,7 @@
 
 use shogi33_solver::{
     adjudicate_repetition, all_materials, apply, in_check, legal_moves, material_from_str,
-    material_to_str, materials_of_size, exact_dtm, perpetual_dtm, solve, Outcome, Position, Repetition,
+    material_to_str, materials_of_size, exact_dtm, exact_dtm_all, perpetual_dtm, solve, Outcome, Position, Repetition,
     Solution, GOTE, MATERIAL_CAPS, SENTE,
 };
 use std::collections::HashSet;
@@ -349,7 +349,7 @@ fn v4_gggg_format_invariants_and_oracle_counts() {
         "shogi33-oracle-v4-{}-gggg.tb",
         std::process::id()
     ));
-    sol.save_compact_v4(&path, &exact_dtm(&sol, &pdtm)).unwrap();
+    sol.save_compact_v4(&path, &exact_dtm_all(&sol)).unwrap();
     let bytes = std::fs::read(&path).unwrap();
 
     let tb = parse_compact(&bytes, b"SH33C004");
@@ -488,7 +488,9 @@ fn v4_exact_dtm_fixed_point_and_playout_gggg() {
         "shogi33-oracle-v4-{}-gggg-playout.tb",
         std::process::id()
     ));
-    sol.save_compact_v4(&path, &exact_dtm(&sol, &pdtm)).unwrap();
+    assert_eq!(exact_dtm(&sol, &pdtm), exact_dtm_all(&sol),
+               "GGGG one-round == joint fixed point");
+    sol.save_compact_v4(&path, &exact_dtm_all(&sol)).unwrap();
     let loaded = Solution::load(&path).unwrap();
     std::fs::remove_file(&path).ok();
     assert_eq!(loaded.perpetual_counts(), (0, 0, 17));

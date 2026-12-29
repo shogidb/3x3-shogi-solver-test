@@ -4350,10 +4350,10 @@ pub fn exact_dtm(solution: &Solution, perpetual_dtm: &[i16]) -> Vec<i16> {
 /// (which depend on perpetual DTMs) by monotone decreasing
 /// iteration from the mate-DTM upper bounds. Each round can only
 /// decrease values, which are bounded below, so this terminates;
-/// in practice the first perpetual computation is already stable
-/// on the signatures checked (see tests/exact_dtm.rs), but the
-/// iteration is what makes the result exact rather than an upper
-/// bound if it is not.
+/// the iteration is load-bearing, not just insurance: on SSPP
+/// the joint iteration shortens 92 positions beyond the first
+/// perpetual computation (see tests/exact_dtm.rs), and it is
+/// what makes the result exact rather than an upper bound.
 pub fn exact_dtm_all(solution: &Solution) -> Vec<i16> {
     let mut mate: Option<Vec<i16>> = None;
     let mut round = 0;

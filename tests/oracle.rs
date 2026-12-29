@@ -3,7 +3,8 @@
 //! #[ignore]d tests run explicitly during optimisation work.
 
 use shogi33_solver::{
-    is_legal_position, material_from_str, material_to_str, Position, GOTE, SENTE,
+    is_legal_position, material_from_str, material_to_str, materials_of_size, Position, GOTE,
+    SENTE,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -19,13 +20,26 @@ struct Row {
 }
 
 fn parse_log(size: u8) -> HashMap<String, Row> {
+    parse_log_with_duplicates(size).0
+}
+
+/// Parse a sweep log, returning also the sorted list of signatures
+/// that appear on more than one material line. Duplicate lines from
+/// past double-runs exist (6-piece: SNNNNL, SSPPPP); they are only
+/// tolerated because every numeric field agrees exactly. A duplicate
+/// that disagrees would silently replace the oracle row under
+/// later-line-wins parsing, so it panics here instead, naming both
+/// lines. (The `time` field legitimately differs and is ignored.)
+fn parse_log_with_duplicates(size: u8) -> (HashMap<String, Row>, Vec<String>) {
     let path = format!(
         "{}/results/all-{}piece.log",
         env!("CARGO_MANIFEST_DIR"),
         size
     );
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let mut rows = HashMap::new();
+    let mut rows: HashMap<String, Row> = HashMap::new();
+    let mut first_line: HashMap<String, String> = HashMap::new();
+    let mut duplicates: Vec<String> = Vec::new();
     for line in text.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() < 16 || f[0] != "material" {
@@ -35,22 +49,41 @@ fn parse_log(size: u8) -> HashMap<String, Row> {
             let i = f.iter().position(|&x| x == name).unwrap();
             f[i + 1].parse().unwrap()
         };
-        // Later lines win: duplicate lines from past double-runs exist.
-        rows.insert(
-            f[1].to_string(),
-            Row {
-                positions: get("positions"),
-                edges: get("edges"),
-                win: get("win"),
-                loss: get("loss"),
-                draw: get("draw"),
-                pwin: get("pwin"),
-                ploss: get("ploss"),
-                max_dtm: get("max_dtm"),
-            },
-        );
+        let row = Row {
+            positions: get("positions"),
+            edges: get("edges"),
+            win: get("win"),
+            loss: get("loss"),
+            draw: get("draw"),
+            pwin: get("pwin"),
+            ploss: get("ploss"),
+            max_dtm: get("max_dtm"),
+        };
+        if let Some(prev) = rows.get(f[1]) {
+            let same = prev.positions == row.positions
+                && prev.edges == row.edges
+                && prev.win == row.win
+                && prev.loss == row.loss
+                && prev.draw == row.draw
+                && prev.pwin == row.pwin
+                && prev.ploss == row.ploss
+                && prev.max_dtm == row.max_dtm;
+            assert!(
+                same,
+                "{size}-piece log: duplicate rows for {} disagree:\n  {}\n  {line}",
+                f[1],
+                first_line[f[1]]
+            );
+            if !duplicates.iter().any(|d| d == f[1]) {
+                duplicates.push(f[1].to_string());
+            }
+        } else {
+            first_line.insert(f[1].to_string(), line.to_string());
+            rows.insert(f[1].to_string(), row);
+        }
     }
-    rows
+    duplicates.sort();
+    (rows, duplicates)
 }
 
 #[test]
@@ -320,6 +353,165 @@ fn oracle_hardest_sfens_are_legal_positions_of_their_signature() {
     // The count may grow (RBSNLP hardest, 6-piece v4 regeneration);
     // it must never collapse.
     assert!(checked >= 44_000, "only {checked} hardest SFENs checked");
+}
+
+#[test]
+fn oracle_log_duplicates_and_golden_hash() {
+    // Pin the known duplicate set so a new double-run line is a
+    // deliberate decision, not silent oracle drift. Duplicates must
+    // already agree numerically (parse_log_with_duplicates panics
+    // otherwise); here only their identity is pinned.
+    for (size, want_dups) in [
+        (4u8, Vec::<&str>::new()),
+        (5, Vec::new()),
+        (6, vec!["SNNNNL", "SSPPPP"]),
+    ] {
+        let (_, dups) = parse_log_with_duplicates(size);
+        assert_eq!(dups, want_dups, "{size}-piece duplicate log rows");
+    }
+    // Golden FNV-1a hash over sorted per-signature rows. The totals
+    // tests pin column sums; this pins the per-signature
+    // distribution against compensating edits (two rows swapped or
+    // edited in offsetting ways) that sums cannot see. Hand-rolled
+    // FNV-1a (not DefaultHasher) so the pinned values are stable
+    // across Rust versions. Cross-checked against the totals in
+    // oracle_signature_counts_and_totals /
+    // oracle_results_outcome_totals before pinning.
+    for (size, want) in [
+        (4u8, 0xcf53_07e6_ac50_e28fu64),
+        (5, 0xaafc_9c46_5dd4_dcaa),
+        (6, 0x1f6f_d92e_c6ef_c086),
+    ] {
+        let rows = parse_log(size);
+        let mut sigs: Vec<&String> = rows.keys().collect();
+        sigs.sort();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for sig in sigs {
+            let r = &rows[sig];
+            let line = format!(
+                "{sig} {} {} {} {} {} {} {} {}\n",
+                r.positions, r.edges, r.win, r.loss, r.draw, r.pwin, r.ploss, r.max_dtm
+            );
+            for b in line.bytes() {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        assert_eq!(hash, want, "{size}-piece log golden hash");
+    }
+}
+
+#[test]
+fn oracle_memory_log_signature_sets() {
+    // The peak-RSS logs must cover exactly the solve-log signatures.
+    // Known gap: 6-piece memory log lacks only RBSNLP (the final
+    // signature solved, after the memory sweep); pinning it here
+    // makes the gap explicit and closes loudly when filled. The
+    // same duplicate pair as the solve log appears (peak values may
+    // differ slightly between double-runs, so only identity is
+    // pinned, not the values).
+    for size in [4u8, 5, 6] {
+        let path = format!(
+            "{}/results/all-{}piece-memory.log",
+            env!("CARGO_MANIFEST_DIR"),
+            size
+        );
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let mut seen: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            // One 6-piece row (RBGSLP) uses the variant spelling
+            // "peak_rss 5665.1MB" instead of "peak_rss_mb 5665.1".
+            if f.len() >= 4 && f[0] == "material" && (f[2] == "peak_rss_mb" || f[2] == "peak_rss")
+            {
+                // Peak RSS must be a positive number, not a placeholder.
+                let peak: f64 = f[3]
+                    .trim_end_matches("MB")
+                    .parse()
+                    .unwrap_or_else(|_| panic!("{line}"));
+                assert!(peak > 0.0, "{line}");
+                seen.push(f[1].to_string());
+            }
+        }
+        let unique: HashSet<&str> = seen.iter().map(String::as_str).collect();
+        let mut dups: Vec<&str> = unique
+            .iter()
+            .copied()
+            .filter(|s| seen.iter().filter(|x| x.as_str() == *s).count() > 1)
+            .collect();
+        dups.sort_unstable();
+        if size == 6 {
+            assert_eq!(dups, ["SNNNNL", "SSPPPP"], "6-piece memory-log duplicates");
+        } else {
+            assert!(dups.is_empty(), "{size}-piece memory-log duplicates {dups:?}");
+        }
+        let solve_sigs: HashSet<String> = parse_log(size).into_keys().collect();
+        let missing: Vec<&str> = solve_sigs
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !unique.contains(s))
+            .collect();
+        let extra: Vec<&str> = unique
+            .iter()
+            .copied()
+            .filter(|s| !solve_sigs.contains(*s))
+            .collect();
+        assert!(extra.is_empty(), "{size}-piece memory log extras {extra:?}");
+        if size == 6 {
+            assert_eq!(missing, ["RBSNLP"], "6-piece memory log missing set");
+        } else {
+            assert!(missing.is_empty(), "{size}-piece memory log missing {missing:?}");
+        }
+    }
+}
+
+#[test]
+fn ui_signature_lists_match_material_enumeration() {
+    // docs/app.js hand-maintains SIG4/SIG5 (the signatures the Pages
+    // UI will fetch tablebases for). They must be exactly the
+    // caps-aware material enumeration, sorted and duplicate-free:
+    // a typo would make a solved signature unreachable in the UI
+    // (or fetch a nonexistent tablebase) with no other test
+    // noticing. AVAILABLE is pinned to SIG4+SIG5 as a tripwire:
+    // when 6-piece distribution lands and SIG6 is added, this test
+    // must be extended in the same commit.
+    let path = format!("{}/docs/app.js", env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let list_after = |name: &str| -> Vec<String> {
+        let marker = format!("const {name} = \"");
+        let start = text
+            .find(&marker)
+            .unwrap_or_else(|| panic!("docs/app.js: {name} list not found"))
+            + marker.len();
+        let end = text[start..].find('"').unwrap() + start;
+        text[start..end].split_whitespace().map(str::to_string).collect()
+    };
+    for (name, size) in [("SIG4", 4u8), ("SIG5", 5)] {
+        let ui = list_after(name);
+        let mut expected: Vec<String> = materials_of_size(size, u8::MAX)
+            .iter()
+            .map(|&m| material_to_str(m))
+            .collect();
+        expected.sort();
+        assert_eq!(ui.len(), expected.len(), "{name} length");
+        let unique: HashSet<&str> = ui.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), ui.len(), "{name} has duplicates");
+        assert!(
+            ui.windows(2).all(|w| w[0] < w[1]),
+            "{name} not strictly sorted"
+        );
+        assert_eq!(ui, expected, "{name} vs materials_of_size({size})");
+        // Every UI signature is also in the established sweep log.
+        let rows = parse_log(size);
+        for sig in &ui {
+            assert!(rows.contains_key(sig), "{name} {sig} not in {size}-piece log");
+        }
+    }
+    assert!(
+        text.contains("const AVAILABLE = new Set([...SIG4, ...SIG5]);"),
+        "docs/app.js AVAILABLE changed: extend this test to cover the new \
+         signature lists (e.g. SIG6 vs materials_of_size(6)) in the same commit"
+    );
 }
 
 /// Heavy oracle: re-solve a sample signature and compare counts with

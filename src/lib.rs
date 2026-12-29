@@ -3189,6 +3189,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         mmap_slots: usize,
         mmap_count: usize,
         mmap_path: Option<String>,
+        arena_cap: usize,
     }
     impl Memo {
         fn new() -> Self {
@@ -3219,6 +3220,10 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 mmap_slots: 0,
                 mmap_count: 0,
                 mmap_path: std::env::var("SH33_PERP_MMAP").ok(),
+                arena_cap: std::env::var("SH33_PERP_ARENA_CAP")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(8_000_000),
             }
         }
         fn mmap_init(&mut self, slots: usize) {
@@ -3377,7 +3382,44 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 slot = (slot + 1) & mask;
             }
         }
+        /// Switch arena memo to hash128 in place once it reaches
+        /// SH33_PERP_ARENA_CAP states (default 8M): arena keys are
+        /// ~100 B/state and OOM the 6 GB cgroup around 25M states
+        /// on hard 6-piece signatures (GGGLPP/GGGLLP/RRGNNN),
+        /// wasting minutes before the hash-memo retry. Converting
+        /// in place keeps every memo entry (128-bit hash, same
+        /// collision bound as SH33_PERP_HASH_MEMO) and drops the
+        /// arena, so no search progress is lost.
+        fn switch_to_hash(&mut self) {
+            self.hashes = (0..self.values.len())
+                .map(|id| Self::hash128(self.key_of(id)))
+                .collect();
+            self.arena = Vec::new();
+            self.offsets = Vec::new();
+            self.lens = Vec::new();
+            self.hash_mode = true;
+            // Slot hash changes (hash128 low bits), so rehash.
+            let mut new_table = vec![0u32; self.table.len()];
+            let mask = new_table.len() - 1;
+            for id in 0..self.values.len() {
+                let mut slot = (self.hashes[id] as u64 & !1) as usize & mask;
+                while new_table[slot] != 0 {
+                    slot = (slot + 1) & mask;
+                }
+                new_table[slot] = id as u32 + 1;
+            }
+            self.table = new_table;
+            eprintln!(
+                "[perpetual-dtm] arena cap reached at {} states; switched to hash128 memo",
+                self.values.len()
+            );
+        }
         fn insert(&mut self, key: &[u32], value: i32, flag: i8) {
+            if !self.hash_mode && self.mmap_path.is_none() {
+                if self.arena_cap > 0 && self.values.len() >= self.arena_cap {
+                    self.switch_to_hash();
+                }
+            }
             if self.mmap_path.is_some() {
                 self.mmap_put(Self::hash(key) | 1, value, flag);
                 return;

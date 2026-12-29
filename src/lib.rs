@@ -2727,6 +2727,43 @@ pub fn perpetual_dtm_with_mate_dtm(
     solution: &Solution,
     mate_dtm: Option<&[i16]>,
 ) -> Vec<i16> {
+    let mut out = vec![-1i16; solution.keys.len()];
+    for (i, v) in perpetual_dtm_filtered(solution, mate_dtm, None).0 {
+        out[i] = v;
+    }
+    out
+}
+
+/// Worklist filter statistics for one filtered F call (both
+/// attackers). Accumulated by `exact_dtm_all` into a single
+/// summary line, the last stderr output of the call, so it
+/// survives the conversion chain's tail-3 stderr retention.
+#[derive(Default)]
+struct FilterStats {
+    seeds: usize,
+    affected: usize,
+    residual: usize,
+    roots_computed: usize,
+    roots_total: usize,
+    valve_tripped: usize,
+}
+
+/// Filtered F: like `perpetual_dtm_with_mate_dtm`, but when
+/// `changed_mate` is `Some` (bitset over solution indices of mate
+/// entries whose terminal DTM decreased since the previous F
+/// call), only perpetual roots that can reach a changed mate
+/// exit (winner == attacker; see the dependency contract at
+/// `Search::classify`) through the residual edge graph are
+/// recomputed. Returns sparse `(index, dtm)` root updates;
+/// non-returned roots keep their previous value exactly (their
+/// history game is unchanged: history constraints only remove
+/// transitions from the edge graph, so reachability there
+/// over-approximates). Unfiltered (`None`) computes every root.
+fn perpetual_dtm_filtered(
+    solution: &Solution,
+    mate_dtm: Option<&[i16]>,
+    changed_mate: Option<&[u64]>,
+) -> (Vec<(usize, i16)>, FilterStats) {
     const INF: i32 = 1_000_000_000;
 
     // Full (non-canonical) residual positions, as in
@@ -3073,6 +3110,16 @@ pub fn perpetual_dtm_with_mate_dtm(
     }
     impl Search<'_> {
         /// (value, dtm, perpetual) of a full position, via canonical key.
+        ///
+        /// DEPENDENCY CONTRACT (worklist filtered F): `mate_dtm` is
+        /// read here ONLY for mate positions (`value != 0`), and in
+        /// `solve`/`transitions` that DTM affects the game value
+        /// only when the mate winner is the attacker (otherwise the
+        /// leaf is the constant INF). `perpetual_dtm_filtered`'s
+        /// seed set is exactly the residual positions with a move
+        /// to a changed mate position won by the attacker; if this
+        /// read ever widens (e.g. perpetual DTM), that seed set
+        /// becomes incomplete silently. Keep them in sync.
         fn classify(&self, pos: &Position) -> (i8, i16, i8) {
             let key = if self.solution.canonical {
                 canonical_key(pos)
@@ -3586,10 +3633,11 @@ pub fn perpetual_dtm_with_mate_dtm(
         }
     }
 
-    let mut out = vec![-1i16; solution.keys.len()];
+    let mut sparse: Vec<(usize, i16)> = Vec::new();
+    let mut stats = FilterStats::default();
     for attacker in [SENTE, GOTE] {
         // Large-stack thread: history depth can be long.
-        let results: Vec<(usize, i32)> = std::thread::scope(|scope| {
+        let (results, atk_stats) = std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .stack_size(1 << 29)
                 .spawn_scoped(scope, || {
@@ -3599,8 +3647,17 @@ pub fn perpetual_dtm_with_mate_dtm(
                     // entries. Transient positions are never
                     // revisited, and omitting them collapses the
                     // abstract state space.
-                    let (cyclic, comp) = {
+                    let (cyclic, comp, affected, mut atk_stats) = {
                         let n = positions.len();
+                        let mut atk_stats = FilterStats::default();
+                        // Seed: residual position with a move to a
+                        // changed mate exit won by the attacker
+                        // (exact dependency set; see classify).
+                        let mut seed: Vec<bool> = if changed_mate.is_some() {
+                            vec![false; n]
+                        } else {
+                            Vec::new()
+                        };
                         let mut edges: Vec<Vec<u32>> = vec![Vec::new(); n];
                         for (i, pos) in positions.iter().enumerate() {
                             for mv in legal_moves(pos) {
@@ -3616,9 +3673,22 @@ pub fn perpetual_dtm_with_mate_dtm(
                                     continue;
                                 };
                                 let idx = idx as usize;
-                                if solution.value[idx] != 0
-                                    || solution.perpetual[idx] == 0
-                                {
+                                if solution.value[idx] != 0 {
+                                    if let Some(changed) = changed_mate {
+                                        if changed[idx >> 6] >> (idx & 63) & 1 == 1 {
+                                            let winner = if solution.value[idx] == 1 {
+                                                next.turn
+                                            } else {
+                                                1 - next.turn
+                                            };
+                                            if winner == attacker {
+                                                seed[i] = true;
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if solution.perpetual[idx] == 0 {
                                     continue;
                                 }
                                 let winner = if solution.perpetual[idx] == 1 {
@@ -3702,7 +3772,71 @@ pub fn perpetual_dtm_with_mate_dtm(
                             cyclic.iter().filter(|&&c| c).count(),
                             n
                         );
-                        (cyclic, comp_id)
+                        // Reverse reachability from seeds over the
+                        // residual edge graph. Edges/CSR are dropped
+                        // at the end of this block, before Search
+                        // construction, bounding transient memory to
+                        // the SCC phase where edges already exist.
+                        let affected: Option<Vec<bool>> = if changed_mate.is_some() {
+                            atk_stats.seeds = seed.iter().filter(|&&x| x).count();
+                            atk_stats.residual = n;
+                            // Reverse CSR by counting sort.
+                            let mut rev_off = vec![0u32; n + 1];
+                            for es in &edges {
+                                for &j in es {
+                                    rev_off[j as usize + 1] += 1;
+                                }
+                            }
+                            for k in 0..n {
+                                rev_off[k + 1] += rev_off[k];
+                            }
+                            let mut rev = vec![0u32; rev_off[n] as usize];
+                            let mut cursor = rev_off.clone();
+                            for (i, es) in edges.iter().enumerate() {
+                                for &j in es {
+                                    rev[cursor[j as usize] as usize] = i as u32;
+                                    cursor[j as usize] += 1;
+                                }
+                            }
+                            drop(edges);
+                            let mut affected = seed;
+                            let mut stack: Vec<u32> = (0..n as u32)
+                                .filter(|&i| affected[i as usize])
+                                .collect();
+                            while let Some(v) = stack.pop() {
+                                for &pre in &rev
+                                    [rev_off[v as usize] as usize..rev_off[v as usize + 1] as usize]
+                                {
+                                    if !affected[pre as usize] {
+                                        affected[pre as usize] = true;
+                                        stack.push(pre);
+                                    }
+                                }
+                            }
+                            atk_stats.affected =
+                                affected.iter().filter(|&&x| x).count();
+                            // Safety valve (residual affected
+                            // fraction, free to compute): a near-full
+                            // affected set gains nothing from the
+                            // filter and loses memo warmth.
+                            let max_frac: f64 = std::env::var(
+                                "SH33_EXACT_DTM_WORKLIST_MAX_FRAC",
+                            )
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0.7);
+                            if n > 0
+                                && atk_stats.affected as f64 > max_frac * n as f64
+                            {
+                                atk_stats.valve_tripped += 1;
+                                None
+                            } else {
+                                Some(affected)
+                            }
+                        } else {
+                            None
+                        };
+                        (cyclic, comp_id, affected, atk_stats)
                     };
                     let mut search = Search {
                         solution,
@@ -3732,6 +3866,10 @@ pub fn perpetual_dtm_with_mate_dtm(
                     };
                     let mut ckpt_done: std::collections::HashMap<usize, i32> =
                         std::collections::HashMap::new();
+                    assert!(
+                        changed_mate.is_none() || mate_dtm.is_some(),
+                        "filtered F requires mate terminals"
+                    );
                     if let Some(p) = &ckpt_path {
                         if let Ok(text) = std::fs::read_to_string(p) {
                             for line in text.lines() {
@@ -3836,7 +3974,12 @@ pub fn perpetual_dtm_with_mate_dtm(
                             assert!(v >= 0 && v < INF, "retrograde: root {i} unresolved {v}");
                         }
                         ckpt.flush();
-                        return results;
+                        // Retro is an oracle path: the worklist
+                        // filter is ignored (all roots computed);
+                        // sparse merge handles computed=all.
+                        atk_stats.roots_total = results.len();
+                        atk_stats.roots_computed = results.len();
+                        return (results, atk_stats);
                     }
                     let mut results = Vec::new();
                     let root_chunk: usize = std::env::var("SH33_PERP_ROOT_CHUNK")
@@ -3857,6 +4000,13 @@ pub fn perpetual_dtm_with_mate_dtm(
                         if root_attacker != attacker {
                             continue;
                         }
+                        atk_stats.roots_total += 1;
+                        let root_idx = pos_index[&solution.keys[i]];
+                        if let Some(affected) = &affected {
+                            if !affected[root_idx as usize] {
+                                continue;
+                            }
+                        }
                         if let Some(&v) = ckpt_done.get(&i) {
                             results.push((i, v));
                             continue;
@@ -3868,7 +4018,6 @@ pub fn perpetual_dtm_with_mate_dtm(
                             search.memo = Memo::new();
                         }
                         roots_done += 1;
-                        let root_idx = pos_index[&solution.keys[i]];
                         let mut state = vec![root_idx];
                         if search.cyclic[root_idx as usize] {
                             state.push(root_idx | (1 << 24) | (1 << 26) | (1 << 27));
@@ -3907,17 +4056,24 @@ pub fn perpetual_dtm_with_mate_dtm(
                         search.memo.arena.len()
                     );
                     ckpt.flush();
-                    results
+                    atk_stats.roots_computed = results.len();
+                    (results, atk_stats)
                 })
                 .unwrap()
                 .join()
                 .unwrap()
         });
+        stats.seeds += atk_stats.seeds;
+        stats.affected += atk_stats.affected;
+        stats.residual += atk_stats.residual;
+        stats.roots_computed += atk_stats.roots_computed;
+        stats.roots_total += atk_stats.roots_total;
+        stats.valve_tripped += atk_stats.valve_tripped;
         for (i, v) in results {
-            out[i] = v as i16;
+            sparse.push((i, v as i16));
         }
     }
-    out
+    (sparse, stats)
 }
 
 
@@ -4104,6 +4260,31 @@ pub fn exact_dtm(solution: &Solution, perpetual_dtm: &[i16]) -> Vec<i16> {
             _ => solution.dtm[i],
         })
         .collect();
+    let seeds: Vec<usize> = (0..n)
+        .filter(|&i| solution.value[i] == 0 && solution.perpetual[i] == -1)
+        .collect();
+    exact_dtm_from(solution, &mut exact, &seeds);
+    exact
+}
+
+/// Incremental G: propagate decreases from `seeds` (perpetual-loss
+/// indices whose new, smaller DTM the caller has already stored
+/// in `exact`) into mate entries of `exact` in place; returns the
+/// mate indices that decreased. Seed completeness rests on: a
+/// mate-loss position has no perpetual successor (else the mover
+/// would avoid mate), so perpetual-win shortening cannot decrease
+/// mate entries except via a shortened perpetual-loss chain --
+/// exactly these seeds. Starting from the previous iterate
+/// (componentwise >= the new fixed point, since terminals only
+/// decrease), the chaotic queue iteration reaches the same fixed
+/// point as a full `exact_dtm` recomputation.
+fn exact_dtm_from(
+    solution: &Solution,
+    exact: &mut [i16],
+    seeds: &[usize],
+) -> Vec<usize> {
+    let n = solution.len();
+    let mut decreased_mate: Vec<usize> = Vec::new();
     let index = KeyIndex::build_with(n, |i| solution.keys[i]);
     let idx_of = |pos: &Position| -> Option<usize> {
         let key = if solution.canonical {
@@ -4125,16 +4306,16 @@ pub fn exact_dtm(solution: &Solution, perpetual_dtm: &[i16]) -> Vec<i16> {
         }
     };
     // Seeds: mate wins with a faster perpetual-loss successor.
-    for i in 0..n {
-        if solution.value[i] != 0 || solution.perpetual[i] != -1 {
-            continue;
-        }
+    // `exact[i]` already holds the seed's (new) perpetual DTM.
+    for &i in seeds {
+        debug_assert!(solution.value[i] == 0 && solution.perpetual[i] == -1);
         let q = Position::from_key(solution.keys[i]);
-        let candidate = perpetual_dtm[i] + 1;
+        let candidate = exact[i] + 1;
         for p in predecessors(&q) {
             if let Some(pi) = idx_of(&p) {
                 if solution.value[pi] == 1 && candidate < exact[pi] {
                     exact[pi] = candidate;
+                    decreased_mate.push(pi);
                     push(pi, &mut queue, &mut in_queue);
                 }
             }
@@ -4151,6 +4332,7 @@ pub fn exact_dtm(solution: &Solution, perpetual_dtm: &[i16]) -> Vec<i16> {
                     let candidate = exact[x] + 1;
                     if candidate < exact[pi] {
                         exact[pi] = candidate;
+                        decreased_mate.push(pi);
                         push(pi, &mut queue, &mut in_queue);
                     }
                 }
@@ -4166,6 +4348,7 @@ pub fn exact_dtm(solution: &Solution, perpetual_dtm: &[i16]) -> Vec<i16> {
                         let candidate = worst + 1;
                         if candidate < exact[pi] {
                             exact[pi] = candidate;
+                            decreased_mate.push(pi);
                             push(pi, &mut queue, &mut in_queue);
                         }
                     }
@@ -4174,7 +4357,9 @@ pub fn exact_dtm(solution: &Solution, perpetual_dtm: &[i16]) -> Vec<i16> {
             }
         }
     }
-    exact
+    decreased_mate.sort_unstable();
+    decreased_mate.dedup();
+    decreased_mate
 }
 
 /// Exact fresh-position DTM for every decisive position, solving
@@ -4188,6 +4373,16 @@ pub fn exact_dtm(solution: &Solution, perpetual_dtm: &[i16]) -> Vec<i16> {
 /// perpetual computation (see tests/exact_dtm.rs), and it is
 /// what makes the result exact rather than an upper bound.
 pub fn exact_dtm_all(solution: &Solution) -> Vec<i16> {
+    if std::env::var_os("SH33_EXACT_DTM_NO_WORKLIST").is_some() {
+        return exact_dtm_all_legacy(solution);
+    }
+    exact_dtm_all_worklist(solution)
+}
+
+/// Legacy joint iteration: full F + full G every round until the
+/// mate entries stop changing. Kept verbatim behind
+/// `SH33_EXACT_DTM_NO_WORKLIST` for same-binary A/B and rollback.
+fn exact_dtm_all_legacy(solution: &Solution) -> Vec<i16> {
     let mut mate: Option<Vec<i16>> = None;
     let mut round = 0;
     loop {
@@ -4211,6 +4406,88 @@ pub fn exact_dtm_all(solution: &Solution) -> Vec<i16> {
         }
         mate = Some(exact);
     }
+}
+
+/// Worklist joint iteration: round 1 is identical to legacy;
+/// later rounds recompute only perpetual roots that can reach a
+/// mate entry decreased since the previous F call (filtered F)
+/// and propagate only from shortened perpetual-loss seeds
+/// (incremental G). After each batch `(pdtm, exact)` equals the
+/// legacy iteration's next iterate, hence the same fixed point.
+/// Early returns: no changed mate entries == legacy stable;
+/// perpetual change with no perpetual-loss seed (only
+/// perpetual-win shortening) leaves mate entries unchanged under
+/// G; seeds with no mate decrease leave the next F input
+/// unchanged. All three are the legacy fixed point.
+fn exact_dtm_all_worklist(solution: &Solution) -> Vec<i16> {
+    let n = solution.len();
+    let mut pdtm = perpetual_dtm_with_mate_dtm(solution, None);
+    let mut exact = exact_dtm(solution, &pdtm);
+    let mut changed = vec![0u64; n.div_ceil(64)];
+    let mut any_changed = false;
+    for i in 0..n {
+        if solution.value[i] != 0 && exact[i] < solution.dtm[i] {
+            changed[i >> 6] |= 1 << (i & 63);
+            any_changed = true;
+        }
+    }
+    let mut total = FilterStats::default();
+    let mut batches = 0usize;
+    loop {
+        if !any_changed {
+            break;
+        }
+        batches += 1;
+        let (updates, stats) =
+            perpetual_dtm_filtered(solution, Some(&exact), Some(&changed));
+        total.seeds += stats.seeds;
+        total.affected += stats.affected;
+        total.residual += stats.residual;
+        total.roots_computed += stats.roots_computed;
+        total.roots_total += stats.roots_total;
+        total.valve_tripped += stats.valve_tripped;
+        let mut seeds: Vec<usize> = Vec::new();
+        let mut any_p_change = false;
+        for (i, v) in updates {
+            // Monotonicity + parity tripwires (release-active):
+            // a violation is the cheapest possible signal of a
+            // seed-completeness bug.
+            assert!(
+                v <= pdtm[i] && (v - pdtm[i]) % 2 == 0,
+                "worklist F: root {i} pdtm {} -> {v} not a same-parity decrease",
+                pdtm[i]
+            );
+            if v < pdtm[i] {
+                any_p_change = true;
+                pdtm[i] = v;
+                exact[i] = v;
+                if solution.perpetual[i] == -1 {
+                    seeds.push(i);
+                }
+            }
+        }
+        if !any_p_change || seeds.is_empty() {
+            break;
+        }
+        let decreased_mate = exact_dtm_from(solution, &mut exact, &seeds);
+        changed.iter_mut().for_each(|w| *w = 0);
+        any_changed = !decreased_mate.is_empty();
+        for i in decreased_mate {
+            changed[i >> 6] |= 1 << (i & 63);
+        }
+    }
+    // Single summary line, last stderr output of the call, so it
+    // survives the conversion chain's tail-3 stderr retention.
+    eprintln!(
+        "[exact-dtm] worklist batches {batches} seeds {} affected {}/{} roots {}/{} valve {}",
+        total.seeds,
+        total.affected,
+        total.residual,
+        total.roots_computed,
+        total.roots_total,
+        total.valve_tripped
+    );
+    exact
 }
 
 mod keystore;
@@ -4920,6 +5197,68 @@ mod tests {
                 }
             }
             assert_eq!(max_dtm, expected_max, "{name}");
+        }
+    }
+
+    #[test]
+    fn worklist_exact_dtm_all_equals_legacy_and_filtered_f() {
+        // Worklist incremental F+G must reproduce the legacy joint
+        // iteration exactly, and filtered F's computed roots must
+        // equal full F while non-computed roots keep round-1 pdtm.
+        for name in ["SSPP", "SSSP"] {
+            let sol = solve(material_from_str(name).unwrap());
+            let worklist = exact_dtm_all_worklist(&sol);
+            let legacy = exact_dtm_all_legacy(&sol);
+            assert_eq!(worklist, legacy, "{name} worklist != legacy");
+            // Filtered F unit check with the round-1 changed mask.
+            let pdtm1 = perpetual_dtm(&sol);
+            let exact1 = exact_dtm(&sol, &pdtm1);
+            let mut changed = vec![0u64; sol.len().div_ceil(64)];
+            for i in 0..sol.len() {
+                if sol.value[i] != 0 && exact1[i] < sol.dtm[i] {
+                    changed[i >> 6] |= 1 << (i & 63);
+                }
+            }
+            let full = perpetual_dtm_with_mate_dtm(&sol, Some(&exact1));
+            let (sparse, stats) =
+                perpetual_dtm_filtered(&sol, Some(&exact1), Some(&changed));
+            let mut merged = pdtm1.clone();
+            for (i, v) in &sparse {
+                merged[*i] = *v;
+            }
+            assert_eq!(merged, full, "{name} filtered F merged != full F");
+            eprintln!(
+                "{name} filtered roots {}/{} affected {}/{}",
+                stats.roots_computed, stats.roots_total, stats.affected, stats.residual
+            );
+        }
+    }
+
+    #[test]
+    fn mate_loss_has_no_perpetual_successor() {
+        // Seed-completeness invariant for incremental G: a mate
+        // loss's successors are all mate wins (a perpetual or draw
+        // successor would block mate-loss classification), so
+        // perpetual-win shortening cannot reach mate entries
+        // except via a shortened perpetual-loss predecessor.
+        for name in ["SSSP", "RRGN"] {
+            let sol = solve(material_from_str(name).unwrap());
+            let index: std::collections::HashMap<u128, usize> =
+                sol.keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+            for i in 0..sol.len() {
+                if sol.value[i] != -1 {
+                    continue;
+                }
+                let pos = Position::from_key(sol.keys[i]);
+                for mv in legal_moves(&pos) {
+                    let idx = index[&canonical_key(&apply(&pos, mv))];
+                    assert_eq!(
+                        sol.value[idx], 1,
+                        "{name} mate loss {} has non-mate-win successor",
+                        pos.to_sfen()
+                    );
+                }
+            }
         }
     }
 

@@ -4669,8 +4669,16 @@ pub fn exact_dtm_all(solution: &Solution) -> Vec<i16> {
             let changed = prev.iter().zip(&exact).filter(|(a, b)| a != b).count();
             eprintln!("[exact-dtm] round {round} changed {changed}");
         }
+        // Perpetual DTMs depend only on mate-position terminals, so
+        // once the mate entries stop changing, the next perpetual
+        // recomputation would reproduce pdtm exactly and this round
+        // is already the fixed point; skip the confirmation round.
         let stable = match &mate {
-            Some(prev) => *prev == exact,
+            Some(prev) => prev
+                .iter()
+                .zip(&exact)
+                .enumerate()
+                .all(|(i, (a, b))| solution.value[i] == 0 || a == b),
             None => false,
         };
         if stable {

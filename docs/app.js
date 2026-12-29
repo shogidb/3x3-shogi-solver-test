@@ -481,9 +481,11 @@ if (typeof document !== "undefined") {
     if (result.outcome === "perpetual-win" || result.outcome === "perpetual-loss") {
       // Legacy tablebase without DTM for these positions; current
       // tablebases encode them as ordinary wins with DTM.
-      return result.outcome === "perpetual-win" ? "win" : "loss";
+      const winner = result.outcome === "perpetual-win" ? pos.turn : 1 - pos.turn;
+      return `${winner === SENTE ? "sente" : "gote"} wins`;
     }
-    return `${result.outcome} in ${result.dtm} plies`;
+    const winner = result.outcome === "win" ? pos.turn : 1 - pos.turn;
+    return `${winner === SENTE ? "sente" : "gote"} wins in ${result.dtm} plies`;
   }
 
   // From the mover's perspective (mover = side not to move in `pos`,
@@ -542,13 +544,13 @@ if (typeof document !== "undefined") {
     };
     $("gote-hand").textContent = `gote hand: ${handText(GOTE)}`;
     $("hands").textContent =
-      `sente hand: ${handText(SENTE)} / ${current.turn === SENTE ? "sente" : "gote"} to move` +
+      `sente hand: ${handText(SENTE)}` +
       (inCheck(current, current.turn) ? " (in check)" : "");
     const result = lookup(current);
     $("outcome").textContent = gameResult
       ? (gameResult.draw
           ? "draw (repetition)"
-          : (gameResult.winner === current.turn ? "win" : "loss"))
+          : `${gameResult.winner === SENTE ? "sente" : "gote"} wins`)
       : outcomeText(current, result);
     const movesDiv = $("moves");
     movesDiv.innerHTML = "";

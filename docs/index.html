@@ -32,6 +32,7 @@
   .hardest-list details[open] { display: block; margin-left: 0; }
   .hardest-list details ul { padding-left: 1rem; margin: 0.2rem 0; }
   #hardest-count { color: #555; margin-left: 0.5rem; }
+  #hardest-note { color: #555; font-size: 0.9rem; margin: 0.2rem 0 0.6rem; }
   details.about { margin-top: 1.5rem; }
 </style>
 </head>
@@ -57,6 +58,7 @@ longest forced win (all positions tied for 1st, then 2nd), sorted by
 distance to the end in plies, descending. Filter by signature
 (e.g. <code>RB</code> or <code>SSSPP</code>; letter order does not matter):</p>
 <p><input id="hardest-filter" aria-label="Filter signatures" placeholder="filter signatures"><span id="hardest-count"></span></p>
+<p id="hardest-note" hidden></p>
 <p id="hardest-error" hidden><span id="hardest-error-text"></span>
   <button id="hardest-retry">Retry</button></p>
 <details id="hardest-4"><summary>4-piece signatures (196)</summary>

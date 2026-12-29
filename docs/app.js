@@ -641,7 +641,13 @@ if (typeof document !== "undefined") {
     if (!hardestData || hardestBuilt.has(size)) return;
     hardestBuilt.add(size);
     const ul = $("hardest-list-" + size);
-    for (const e of hardestData[size] || []) {
+    const entries = hardestData[size] || [];
+    // When every entry in the section is still mate-DTM, the note
+    // above the list says so once; repeating it per entry only
+    // bloats the grid. Mark entries individually only when mixed.
+    const uniformPending = entries.length > 0 &&
+      entries.every((e) => e.v4 === false);
+    for (const e of entries) {
       const li = document.createElement("li");
       const head = document.createElement("a");
       head.href = "#" + encodeURIComponent(e.first.sfens[0]);
@@ -649,8 +655,9 @@ if (typeof document !== "undefined") {
       li.appendChild(head);
       li.appendChild(document.createTextNode(
         ` ${e.first.dtm} plies` +
-        (e.max_dtm !== e.first.dtm ? ` (max DTM ${e.max_dtm})` : "") +
-        (e.v4 === false ? " (mate DTM; exact-DTM conversion pending)" : "")));
+        (e.max_dtm !== e.first.dtm ? ` (overall max ${e.max_dtm})` : "") +
+        (e.v4 === false && !uniformPending
+          ? " (mate DTM, exact pending)" : "")));
       for (const [label, tier] of [["1st", e.first], ["2nd", e.second]]) {
         if (!tier || tier.dtm === null) continue;
         const det = document.createElement("details");
@@ -685,10 +692,14 @@ if (typeof document !== "undefined") {
     if (q) for (const size of ["4", "5", "6"]) { buildHardestSection(size); $("hardest-" + size).open = true; }
     let matches = 0, total = 0;
     for (const size of ["4", "5", "6"]) {
+      let sizeMatches = 0;
       for (const e of hardestData[size] || []) {
         total++;
-        if (!q || e.sig.includes(q)) matches++;
+        if (!q || e.sig.includes(q)) { matches++; sizeMatches++; }
       }
+      // Hide sections the filter empties entirely, so a lookup
+      // does not leave bare headings above empty lists.
+      $("hardest-" + size).hidden = q !== "" && sizeMatches === 0;
       for (const li of $("hardest-list-" + size).children)
         li.style.display = !q || li.dataset.sig.includes(q) ? "" : "none";
     }
@@ -703,6 +714,21 @@ if (typeof document !== "undefined") {
       if (!res.ok) throw new Error(`hardest.json fetch failed (HTTP ${res.status})`);
       hardestData = await res.json();
       $("hardest-error").hidden = true;
+      const pending = ["4", "5", "6"].map((size) => {
+        const entries = hardestData[size] || [];
+        return [size, entries.filter((e) => e.v4 === false).length,
+                entries.length];
+      }).filter(([, n]) => n > 0);
+      $("hardest-note").hidden = false;
+      $("hardest-note").textContent =
+        "“overall max”, when shown, is the longest distance over all " +
+        "positions of the signature (either side to move)." +
+        (pending.length
+          ? " Mate DTM (exact-DTM conversion pending): " +
+            pending.map(([size, n, total]) =>
+              `${n} of ${total} listed ${size}-piece signatures`)
+              .join(", ") + "."
+          : "");
       for (const size of ["4", "5", "6"])
         if ($("hardest-" + size).open) buildHardestSection(size);
       applyHardestFilter();

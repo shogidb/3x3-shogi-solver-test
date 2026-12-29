@@ -2,7 +2,9 @@
 //! truth. Fast (log parsing only); heavy re-solve comparisons belong in
 //! #[ignore]d tests run explicitly during optimisation work.
 
-use shogi33_solver::{material_from_str, material_to_str};
+use shogi33_solver::{
+    is_legal_position, material_from_str, material_to_str, Position, GOTE, SENTE,
+};
 use std::collections::{HashMap, HashSet};
 
 struct Row {
@@ -278,6 +280,41 @@ fn oracle_hardest_consistency() {
     assert_eq!((h4[0].sig.as_str(), h4[0].first_dtm), ("BGSP", 67));
     let h5 = parse_hardest(5);
     assert_eq!((h5[0].sig.as_str(), h5[0].first_dtm), ("RRGPP", 101));
+}
+
+#[test]
+fn oracle_hardest_sfens_are_legal_positions_of_their_signature() {
+    // Every hardest-position SFEN published in docs/hardest.json (the
+    // links the Pages UI hands to a reader) must itself be a legal,
+    // sente-to-move position of exactly its signature, and must
+    // round-trip through the SFEN codec unchanged. This catches a
+    // generator emitting e.g. a position of the wrong material, a
+    // nifu/dead-piece board, or a non-canonical hand spelling, none of
+    // which the DTM/count consistency test above can see.
+    let mut checked = 0usize;
+    for size in [4u8, 5, 6] {
+        for h in parse_hardest(size) {
+            let material = material_from_str(&h.sig).unwrap();
+            for sfen in h.first_sfens.iter().chain(&h.second_sfens) {
+                let pos = Position::from_sfen(sfen)
+                    .unwrap_or_else(|e| panic!("{} {sfen}: {e}", h.sig));
+                assert_eq!(pos.turn, SENTE, "{} {sfen}: not sente to move", h.sig);
+                assert_eq!(pos.material(), material, "{} {sfen}: material", h.sig);
+                assert!(pos.king_square(SENTE).is_some(), "{} {sfen}: sente king", h.sig);
+                assert!(pos.king_square(GOTE).is_some(), "{} {sfen}: gote king", h.sig);
+                assert!(is_legal_position(&pos), "{} {sfen}: illegal position", h.sig);
+                assert_eq!(&pos.to_sfen(), sfen, "{}: SFEN round-trip", h.sig);
+                // Key packing is lossless on every published position.
+                assert_eq!(Position::from_key(pos.key()), pos, "{} {sfen}: key", h.sig);
+                checked += 1;
+            }
+        }
+    }
+    // Guard against the parser silently yielding nothing: at last
+    // generation there were 5,502 + 12,255 + 27,302 = 45,059 SFENs.
+    // The count may grow (RBSNLP hardest, 6-piece v4 regeneration);
+    // it must never collapse.
+    assert!(checked >= 45_059, "only {checked} hardest SFENs checked");
 }
 
 /// Heavy oracle: re-solve a sample signature and compare counts with

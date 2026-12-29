@@ -9,8 +9,9 @@
 //! chosen because it has perpetual wins/losses and genuine draws).
 
 use shogi33_solver::{
-    adjudicate_repetition, all_materials, material_from_str, material_to_str, materials_of_size,
-    perpetual_dtm, solve, Outcome, Position, Repetition, Solution, GOTE, MATERIAL_CAPS, SENTE,
+    adjudicate_repetition, all_materials, apply, in_check, legal_moves, material_from_str,
+    material_to_str, materials_of_size, perpetual_dtm, solve, Outcome, Position, Repetition,
+    Solution, GOTE, MATERIAL_CAPS, SENTE,
 };
 use std::collections::HashSet;
 
@@ -392,23 +393,249 @@ fn v4_gggg_format_invariants_and_oracle_counts() {
 }
 
 #[test]
-fn v3_sssp_in_repo_tablebase_matches_log() {
-    // docs/tb/SSSP.tb is a v3 file: unlike v4 it still carries codes
-    // 1/2 for perpetual win/loss. Its header count and code census
-    // must match the established SSSP row of results/all-4piece.log:
-    // positions 405222, win 189233, loss 214389, draw 965, pwin 399,
-    // ploss 236, max_dtm 62.
-    let path = format!("{}/docs/tb/SSSP.tb", env!("CARGO_MANIFEST_DIR"));
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let tb = parse_compact(&bytes, b"SH33C003");
-    assert_eq!(tb.material, material_from_str("SSSP").unwrap());
-    assert_eq!(tb.keys.len(), 405_222, "header count vs log positions");
-    let (draw, c1, c2, win, loss, max_dtm) = code_stats(&tb.codes);
-    assert_eq!(draw, 965, "v3 genuine draws");
-    assert_eq!(c1, 399, "v3 perpetual wins (code 1)");
-    assert_eq!(c2, 236, "v3 perpetual losses (code 2)");
-    assert_eq!(win, 189_233, "v3 mate wins (odd DTM)");
-    assert_eq!(loss, 214_389, "v3 mate losses (even DTM)");
-    assert_eq!(draw + c1 + c2 + win + loss, 405_222);
-    assert_eq!(max_dtm, 62, "v3 mate max DTM vs log");
+fn v3_all_in_repo_tablebases_match_log() {
+    // Every tablebase shipped in docs/tb/ is a v3 file: unlike v4 it
+    // still carries codes 1/2 for perpetual win/loss. For each one the
+    // header material must equal the file name, and the header count
+    // plus the full code census must match that signature's
+    // established row of results/all-4piece.log. (Previously only
+    // SSSP was checked; a stale or mislabelled sibling file would
+    // have passed unnoticed.)
+    let log_path = format!("{}/results/all-4piece.log", env!("CARGO_MANIFEST_DIR"));
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    let log_row = |sig: &str| -> [u64; 7] {
+        // (positions, win, loss, draw, pwin, ploss, max_dtm); later
+        // lines win, as in tests/oracle.rs.
+        let mut row = None;
+        for line in log.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 16 || f[0] != "material" || f[1] != sig {
+                continue;
+            }
+            let get = |name: &str| -> u64 {
+                let i = f.iter().position(|&x| x == name).unwrap();
+                f[i + 1].parse().unwrap()
+            };
+            row = Some([
+                get("positions"),
+                get("win"),
+                get("loss"),
+                get("draw"),
+                get("pwin"),
+                get("ploss"),
+                get("max_dtm"),
+            ]);
+        }
+        row.unwrap_or_else(|| panic!("{sig} not in all-4piece.log"))
+    };
+
+    let dir = format!("{}/docs/tb", env!("CARGO_MANIFEST_DIR"));
+    let mut sigs: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tb"))
+        .map(|name| name.trim_end_matches(".tb").to_string())
+        .collect();
+    sigs.sort();
+    assert_eq!(
+        sigs,
+        ["BGSN", "GSNL", "RBGS", "RBNL", "RBPP", "RBSP", "SSSP"],
+        "in-repo tablebase set changed; extend this oracle deliberately"
+    );
+    for sig in &sigs {
+        let path = format!("{dir}/{sig}.tb");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let tb = parse_compact(&bytes, b"SH33C003");
+        assert_eq!(tb.material, material_from_str(sig).unwrap(), "{sig} header material");
+        let [positions, win, loss, draw, pwin, ploss, max_dtm] = log_row(sig);
+        assert_eq!(tb.keys.len() as u64, positions, "{sig} header count vs log");
+        let (c_draw, c1, c2, c_win, c_loss, c_max_dtm) = code_stats(&tb.codes);
+        assert_eq!(c_draw as u64, draw, "{sig} genuine draws");
+        assert_eq!(c1 as u64, pwin, "{sig} perpetual wins (code 1)");
+        assert_eq!(c2 as u64, ploss, "{sig} perpetual losses (code 2)");
+        assert_eq!(c_win as u64, win, "{sig} mate wins (odd DTM)");
+        assert_eq!(c_loss as u64, loss, "{sig} mate losses (even DTM)");
+        assert_eq!(c_max_dtm, max_dtm as u128, "{sig} mate max DTM vs log");
+    }
+}
+
+#[test]
+fn v4_exact_dtm_fixed_point_and_playout_gggg() {
+    // The v4 conversion folds perpetual win/loss into ordinary
+    // win/loss with an exact DTM for the *fresh* position (empty
+    // history). GGGG is the smallest signature with all of mate
+    // win/loss, perpetual win/loss and genuine draws, so this is
+    // exhaustive over the conversion's hard cases at trivial cost.
+    //
+    // What does NOT hold, and must not be assumed by playout/best-move
+    // code: the ordinary DTM recurrence with equality. A perpetual
+    // DTM is a value of the history game; after one ply the successor
+    // is no longer fresh, and the history already accumulated can
+    // complete a repetition sooner than the successor's fresh DTM
+    // suggests. Example (GGGG): 1K1/1G1/g1k b 2g is a v4 Loss(18)
+    // whose successors are mate Win(3..=9) and one perpetual Win(21)
+    // -- no Win(17) successor exists, so a "move to DTM-1" filter
+    // (Solution::best_moves, and the same filter in docs/app.js)
+    // yields no move there at all. The invariants below are the
+    // ones that do hold; the exact GGGG counts of positions where
+    // the DTM-1 successor is absent are pinned as an oracle so any
+    // change in perpetual-DTM semantics shows up here deliberately.
+    let material = material_from_str("GGGG").unwrap();
+    let sol = solve(material);
+    let pdtm = perpetual_dtm(&sol);
+    let path = std::env::temp_dir().join(format!(
+        "shogi33-oracle-v4-{}-gggg-playout.tb",
+        std::process::id()
+    ));
+    sol.save_compact_v4(&path, &pdtm).unwrap();
+    let loaded = Solution::load(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    assert_eq!(loaded.perpetual_counts(), (0, 0, 17));
+
+    // (win positions, wins with a Loss(d-1) successor,
+    //  loss positions with d > 0, losses with a Win(d-1) successor)
+    let (mut wins, mut wins_tight, mut losses, mut losses_tight) = (0, 0, 0, 0);
+    for &k in &loaded.keys {
+        let pos = Position::from_key(k);
+        let outcome = loaded.lookup(&pos).expect("own position in space");
+        let successors: Vec<Outcome> = legal_moves(&pos)
+            .iter()
+            .map(|&mv| loaded.lookup(&apply(&pos, mv)).expect("successor in space"))
+            .collect();
+        match outcome {
+            Outcome::Win(d) => {
+                wins += 1;
+                assert!(d >= 1 && d % 2 == 1, "win DTM parity at {}", pos.to_sfen());
+                // A move to a fresh loss exists, and none is faster
+                // than d-1 (else the fresh DTM would be smaller).
+                assert!(
+                    successors.iter().any(|o| matches!(o, Outcome::Loss(_))),
+                    "v4 Win({d}) without move to a loss at {}",
+                    pos.to_sfen()
+                );
+                assert!(
+                    successors
+                        .iter()
+                        .all(|o| !matches!(o, Outcome::Loss(x) if *x < d - 1)),
+                    "v4 Win({d}) has a faster loss successor at {}",
+                    pos.to_sfen()
+                );
+                if successors.contains(&Outcome::Loss(d - 1)) {
+                    wins_tight += 1;
+                }
+            }
+            Outcome::Loss(0) => {
+                assert!(successors.is_empty(), "terminal loss has moves at {}", pos.to_sfen())
+            }
+            Outcome::Loss(d) => {
+                losses += 1;
+                assert!(d >= 2 && d % 2 == 0, "loss DTM parity at {}", pos.to_sfen());
+                // In particular no drawing escape: a perpetual loss
+                // merged into Loss(d) must not retain a Draw successor.
+                assert!(
+                    successors.iter().all(|o| matches!(o, Outcome::Win(_))),
+                    "v4 Loss({d}) with non-win successor at {}",
+                    pos.to_sfen()
+                );
+                // The defender has a move whose fresh value delays at
+                // least d-1 plies (history may shorten it to exactly
+                // d-1 in the actual game; it cannot be that every
+                // successor is a faster fresh win).
+                assert!(
+                    successors
+                        .iter()
+                        .any(|o| matches!(o, Outcome::Win(x) if *x >= d - 1)),
+                    "v4 Loss({d}) with only faster win successors at {}",
+                    pos.to_sfen()
+                );
+                if successors.contains(&Outcome::Win(d - 1)) {
+                    losses_tight += 1;
+                }
+            }
+            Outcome::Draw => {
+                assert!(
+                    successors.iter().all(|o| !matches!(o, Outcome::Loss(_))),
+                    "v4 draw with move to loss at {}",
+                    pos.to_sfen()
+                );
+                assert!(
+                    successors.contains(&Outcome::Draw),
+                    "v4 draw without drawing move at {}",
+                    pos.to_sfen()
+                );
+            }
+            Outcome::PerpetualWin | Outcome::PerpetualLoss => {
+                panic!("v4 lookup leaked a perpetual outcome at {}", pos.to_sfen())
+            }
+        }
+    }
+    // Oracle counts for GGGG (see header comment): every win is
+    // recurrence-tight, and exactly 3 non-terminal losses are not
+    // (their optimal defence is history-shortened, as in the
+    // example above).
+    assert_eq!(wins, 4_393 + 51);
+    // Non-terminal losses; the remaining (6_099 + 24) - 3_488 = 2_635
+    // losses are terminal Loss(0).
+    assert_eq!(losses, 3_488);
+    assert_eq!(wins_tight, wins);
+    assert_eq!(losses_tight, losses - 3);
+
+    // Deterministic best-move (DTM-1) playout from every decisive
+    // position: while a DTM-1 move exists, DTM drops by exactly one
+    // ply per move and no prefix is adjudicated a repetition draw /
+    // continuous-check loss. A playout either reaches terminal
+    // Loss(0) in exactly DTM plies, or stops at a history-shortened
+    // position with no DTM-1 move (counted, and pinned below) --
+    // it must never do anything else.
+    let (mut completed, mut stopped) = (0usize, 0usize);
+    for &k in &loaded.keys {
+        let start = Position::from_key(k);
+        let dtm = match loaded.lookup(&start).unwrap() {
+            Outcome::Win(d) | Outcome::Loss(d) => d,
+            Outcome::Draw => continue,
+            _ => unreachable!(),
+        };
+        let mut pos = start;
+        let mut history: Vec<(u128, u8, bool)> = Vec::new();
+        let mut ply = 0;
+        loop {
+            let remaining = match loaded.lookup(&pos).unwrap() {
+                Outcome::Win(d) | Outcome::Loss(d) => d,
+                other => panic!("playout from {} left decisive values: {other:?}", start.to_sfen()),
+            };
+            assert_eq!(remaining, dtm - ply, "playout DTM step from {}", start.to_sfen());
+            if remaining == 0 {
+                assert!(
+                    legal_moves(&pos).is_empty(),
+                    "terminal position has moves: {}",
+                    pos.to_sfen()
+                );
+                assert_eq!(ply, dtm, "playout from {} mate ply", start.to_sfen());
+                completed += 1;
+                break;
+            }
+            let best = loaded.best_moves(&pos);
+            if best.is_empty() {
+                stopped += 1;
+                break;
+            }
+            let next = apply(&pos, best[0]);
+            history.push((pos.key(), pos.turn, in_check(&next, next.turn)));
+            let mut adjudicated = history.clone();
+            adjudicated.push((next.key(), next.turn, false));
+            assert_eq!(
+                adjudicate_repetition(&adjudicated),
+                Repetition::None,
+                "best-move playout from {} repeats illegally at ply {} ({})",
+                start.to_sfen(),
+                ply + 1,
+                next.to_sfen()
+            );
+            pos = next;
+            ply += 1;
+        }
+    }
+    assert_eq!(completed, 10_492);
+    assert_eq!(stopped, 75);
+    assert_eq!(completed + stopped, 10_584 - 17);
 }

@@ -19,10 +19,11 @@
   .promoted { color: #b00; }
   #hands { margin: 0.3rem 0; }
   #outcome { font-size: 1.3rem; font-weight: bold; margin: 0.3rem 0; }
-  #moves { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.6rem 0; }
-  #moves button { padding: 0.4rem 0.6rem; cursor: pointer; }
-  #moves button.optimal { outline: 3px solid #2a7; font-weight: bold; }
-  #moves button.illegal { color: #999; text-decoration: line-through; cursor: not-allowed; }
+  #moves { margin: 0.6rem 0; line-height: 1.9; font-family: monospace; }
+  #moves a { white-space: nowrap; }
+  #moves .optimal { font-weight: bold; }
+  #moves .illegal { color: #999; text-decoration: line-through; white-space: nowrap; }
+  #moves .disabled { color: #999; }
   input#sfen { width: min(22rem, 90vw); font-family: monospace; }
   .hardest-list { display: grid; gap: 0.2rem 1rem; padding-left: 0;
                   grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));

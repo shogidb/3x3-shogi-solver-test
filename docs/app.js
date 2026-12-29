@@ -488,6 +488,16 @@ if (typeof document !== "undefined") {
     return `${winner === SENTE ? "sente" : "gote"} wins in ${result.dtm} plies`;
   }
 
+  function outcomeShort(pos, result) {
+    if (result.outcome === "draw") return "draw";
+    if (result.outcome === "perpetual-win" || result.outcome === "perpetual-loss") {
+      const winner = result.outcome === "perpetual-win" ? pos.turn : 1 - pos.turn;
+      return winner === SENTE ? "sente" : "gote";
+    }
+    const winner = result.outcome === "win" ? pos.turn : 1 - pos.turn;
+    return `${winner === SENTE ? "sente" : "gote"} ${result.dtm}`;
+  }
+
   let loadError = null; // tablebase fetch/decode error message, if any
   function showBanner(text, retry) {
     $("banner").hidden = !text;
@@ -564,49 +574,50 @@ if (typeof document !== "undefined") {
       }
     }
     for (const { mv, next, nextResult, rep } of moveInfos) {
-      const btn = document.createElement("button");
+      // Links, not buttons: inline flow wraps naturally.  Compact
+      // label "move (winner plies-from-next-position)".
+      const play = (gr) => (e) => {
+        e.preventDefault();
+        history.push({ pos: current, gameResult });
+        if (gr) gameResult = gr;
+        current = next;
+        render();
+      };
+      let el;
       if (rep === "illegal") {
-        btn.textContent = `${moveToUsi(mv)} → illegal (continuous-check repetition)`;
-        btn.disabled = true;
-        btn.className = "illegal";
-      } else if (rep === "win") {
-        btn.textContent = `${moveToUsi(mv)} → ${current.turn === SENTE ? "sente" : "gote"} wins`;
-        btn.className = "optimal";
-        btn.onclick = () => {
-          history.push({ pos: current, gameResult });
-          gameResult = { winner: current.turn };
-          current = next;
-          render();
-        };
-      } else if (rep === "draw") {
-        btn.textContent = `${moveToUsi(mv)} → draw (repetition)`;
-        btn.onclick = () => {
-          history.push({ pos: current, gameResult });
-          gameResult = { draw: true };
-          current = next;
-          render();
-        };
+        el = document.createElement("span");
+        el.textContent = `${moveToUsi(mv)} (illegal)`;
+        el.className = "illegal";
+        el.title = "illegal: continuous-check repetition";
       } else {
-        btn.textContent = nextResult
-          ? `${moveToUsi(mv)} → ${outcomeText(next, nextResult)}`
-          : moveToUsi(mv);
-        if (!gameResult && result && nextResult) {
-          const optimal =
-            (result.outcome === "win" && nextResult.outcome === "loss" && nextResult.dtm === extremalDtm) ||
-            (result.outcome === "loss" && nextResult.outcome === "win" && nextResult.dtm === extremalDtm) ||
-            (result.outcome === "draw" && nextResult.outcome === "draw") ||
-            (result.outcome === "perpetual-win" && nextResult.outcome === "perpetual-loss") ||
-            (result.outcome === "perpetual-loss" && nextResult.outcome === "perpetual-win");
-          if (optimal) btn.className = "optimal";
+        el = document.createElement("a");
+        el.href = "?sfen=" + encodeURIComponent(toSfen(next)).replace(/%20/g, "+");
+        if (rep === "win") {
+          el.textContent = `${moveToUsi(mv)} (${current.turn === SENTE ? "sente" : "gote"})`;
+          el.className = "optimal";
+          el.onclick = play({ winner: current.turn });
+        } else if (rep === "draw") {
+          el.textContent = `${moveToUsi(mv)} (draw)`;
+          el.onclick = play({ draw: true });
+        } else {
+          el.textContent = nextResult
+            ? `${moveToUsi(mv)} (${outcomeShort(next, nextResult)})`
+            : moveToUsi(mv);
+          if (!gameResult && result && nextResult) {
+            const optimal =
+              (result.outcome === "win" && nextResult.outcome === "loss" && nextResult.dtm === extremalDtm) ||
+              (result.outcome === "loss" && nextResult.outcome === "win" && nextResult.dtm === extremalDtm) ||
+              (result.outcome === "draw" && nextResult.outcome === "draw") ||
+              (result.outcome === "perpetual-win" && nextResult.outcome === "perpetual-loss") ||
+              (result.outcome === "perpetual-loss" && nextResult.outcome === "perpetual-win");
+            if (optimal) el.className = "optimal";
+          }
+          if (gameResult) { el.removeAttribute("href"); el.className += " disabled"; }
+          else el.onclick = play(null);
         }
-        btn.disabled = !!gameResult;
-        btn.onclick = () => {
-          history.push({ pos: current, gameResult });
-          current = next;
-          render();
-        };
       }
-      movesDiv.appendChild(btn);
+      movesDiv.appendChild(el);
+      movesDiv.appendChild(document.createTextNode(" "));
     }
     $("back").disabled = history.length === 0;
   }

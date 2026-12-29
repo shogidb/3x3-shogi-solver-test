@@ -3988,8 +3988,16 @@ mod tests {
         // tablebase to the generic solve + save_compact.
         let material = material_from_str("BGSP").unwrap();
         let dir = std::env::temp_dir();
-        let lean_path = dir.join("sh33-lean-build-compact-test.tb");
-        let generic_path = dir.join("sh33-generic-build-compact-test.tb");
+        // PID-unique: parallel cargo test processes must not race
+        // on fixed /tmp filenames.
+        let lean_path = dir.join(format!(
+            "sh33-lean-build-compact-test-{}.tb",
+            std::process::id()
+        ));
+        let generic_path = dir.join(format!(
+            "sh33-generic-build-compact-test-{}.tb",
+            std::process::id()
+        ));
         let report = build_compact_impl(material, &lean_path, true).unwrap();
         let generic = solve_canonical(material, true);
         generic.save_compact(&generic_path).unwrap();

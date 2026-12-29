@@ -89,30 +89,63 @@ fn exact_dtm_mate_recurrence_and_bounds() {
     assert!(total_shortened > 0, "expected some shortened mate DTMs");
 }
 
-#[test]
-fn predecessors_match_forward_generation_gggg() {
-    // Exhaustive: canonical predecessors from unmove generation
-    // equal canonical predecessors from forward move generation.
-    let sol = solve(material_from_str("GGGG").unwrap());
+/// Canonical predecessors from unmove generation must equal
+/// canonical predecessors from forward move generation (the
+/// independent direction). Sparse exact-DTM propagation rests on
+/// unmove generation, so a missing unmove kind silently corrupts
+/// converted DTMs. `stride` > 1 checks a deterministic sample of
+/// target positions (every stride-th canonical index).
+fn assert_predecessors_match_forward(sig: &str, want_positions: usize, stride: usize) {
+    let sol = solve(material_from_str(sig).unwrap());
+    assert_eq!(sol.len(), want_positions, "{sig} positions vs log");
     let index: std::collections::HashMap<u128, usize> =
         sol.keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
-    let mut forward: Vec<std::collections::HashSet<usize>> =
-        vec![Default::default(); sol.len()];
+    // Forward edges as sorted (target, source) pairs: one flat
+    // allocation instead of a HashSet per position.
+    let mut forward: Vec<(u32, u32)> = Vec::with_capacity(sol.edges);
     for (pi, &k) in sol.keys.iter().enumerate() {
         let pos = Position::from_key(k);
         for mv in legal_moves(&pos) {
             let qi = index[&canonical_key(&apply(&pos, mv))];
-            forward[qi].insert(pi);
+            forward.push((qi as u32, pi as u32));
         }
     }
-    for (qi, &k) in sol.keys.iter().enumerate() {
-        let q = Position::from_key(k);
-        let unmove: std::collections::HashSet<usize> = predecessors(&q)
+    forward.sort_unstable();
+    forward.dedup();
+    let mut checked = 0usize;
+    for qi in (0..sol.len()).step_by(stride) {
+        let q = Position::from_key(sol.keys[qi]);
+        let mut unmove: Vec<u32> = predecessors(&q)
             .iter()
             .filter_map(|p| index.get(&canonical_key(p)).copied())
+            .map(|pi| pi as u32)
             .collect();
-        assert_eq!(unmove, forward[qi], "predecessors of {}", q.to_sfen());
+        unmove.sort_unstable();
+        unmove.dedup();
+        let lo = forward.partition_point(|&(t, _)| (t as usize) < qi);
+        let hi = forward.partition_point(|&(t, _)| (t as usize) <= qi);
+        let want: Vec<u32> = forward[lo..hi].iter().map(|&(_, s)| s).collect();
+        assert_eq!(unmove, want, "{sig} predecessors of {}", q.to_sfen());
+        checked += 1;
     }
+    assert!(checked > 0, "{sig} checked no targets");
+}
+
+#[test]
+fn predecessors_match_forward_generation_gggg() {
+    // Gold only: no sliding pieces, no promotion, no N/L/P drops.
+    assert_predecessors_match_forward("GGGG", 10_584, 1);
+}
+
+#[test]
+fn predecessors_match_forward_generation_rbgg_nnlp() {
+    // RBGG adds rook/bishop sliding unmoves (343,290 positions);
+    // NNLP adds knight/lance/pawn drops and promotion unmoves
+    // (508,834 positions). No 4-piece signature has R+B+N+L+P, so
+    // these two cover every unmove kind between them. Position
+    // counts are the results/all-4piece.log rows.
+    assert_predecessors_match_forward("RBGG", 343_290, 1);
+    assert_predecessors_match_forward("NNLP", 508_834, 1);
 }
 
 #[test]

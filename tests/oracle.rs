@@ -507,10 +507,32 @@ fn ui_signature_lists_match_material_enumeration() {
             assert!(rows.contains_key(sig), "{name} {sig} not in {size}-piece log");
         }
     }
+    // SIG6 is the converted subset of the 6-piece enumeration (the
+    // deferred signatures are not yet distributed); SHARD6 must give
+    // one shard digit 1-7 per SIG6 entry.
+    let ui6 = list_after("SIG6");
+    let mut all6: Vec<String> = materials_of_size(6, u8::MAX)
+        .iter()
+        .map(|&m| material_to_str(m))
+        .collect();
+    all6.sort();
+    let deferred = ["RBSNLP", "RRGGNN", "RRGLLP", "RRGLPP"];
+    let expected6: Vec<String> = all6
+        .iter()
+        .filter(|s| !deferred.contains(&s.as_str()))
+        .cloned()
+        .collect();
+    assert_eq!(ui6, expected6, "SIG6 vs materials_of_size(6) minus deferred");
+    let shard6 = list_after("SHARD6");
+    assert_eq!(shard6.len(), 1, "SHARD6 is a single digit string");
+    assert_eq!(shard6[0].len(), ui6.len(), "SHARD6 length vs SIG6");
     assert!(
-        text.contains("const AVAILABLE = new Set([...SIG4, ...SIG5]);"),
-        "docs/app.js AVAILABLE changed: extend this test to cover the new \
-         signature lists (e.g. SIG6 vs materials_of_size(6)) in the same commit"
+        shard6[0].chars().all(|c| ('1'..='7').contains(&c)),
+        "SHARD6 digits must be 1-7"
+    );
+    assert!(
+        text.contains("const AVAILABLE = new Set([...SIG4, ...SIG5, ...SIG6]);"),
+        "docs/app.js AVAILABLE changed: extend this test in the same commit"
     );
 }
 

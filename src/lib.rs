@@ -1121,26 +1121,65 @@ impl Solution {
 
     /// Optimal moves from `pos`: fastest win, slowest loss, or any move
     /// that keeps the draw.
+    ///
+    /// Win/loss moves are selected by the extremal successor DTM
+    /// (minimum loss DTM / maximum win DTM), not by requiring a
+    /// successor at exactly DTM - 1. The two coincide except where
+    /// the v4 DTM recurrence fails, which it does in exactly two
+    /// situations (census over all 4- and 5-piece v4 tablebases;
+    /// see tests/oracle_v4.rs):
+    /// - a perpetual-derived loss whose optimal defence is
+    ///   history-shortened: every successor is a fresh win in at
+    ///   most DTM - 1, the best in DTM + 1 or DTM + 3 (rarely
+    ///   DTM + 5/+7), so no DTM - 1 successor exists and the old
+    ///   filter returned no move at all;
+    /// - a mate win with a perpetual-loss successor faster than
+    ///   DTM - 1: the extremal move wins by continuous check sooner
+    ///   than the mate DTM states.
+    /// In both cases the extremal-successor move is the
+    /// history-optimal one (verified by exact history-game search
+    /// on the signatures checked in the census report), and the
+    /// result is non-empty for every non-terminal decisive position.
     pub fn best_moves(&self, pos: &Position) -> Vec<Move> {
         let outcome = match self.lookup(pos) {
             Some(o) => o,
             None => return Vec::new(),
         };
-        legal_moves(pos)
+        let moves: Vec<(Move, Option<Outcome>)> = legal_moves(pos)
             .into_iter()
-            .filter(|&mv| {
-                let next = apply(pos, mv);
-                match (outcome, self.lookup(&next)) {
-                    (Outcome::Win(d), Some(Outcome::Loss(nd))) => nd == d - 1,
-                    (Outcome::Loss(d), Some(Outcome::Win(nd))) => nd == d - 1,
-                    (Outcome::Draw, Some(Outcome::Draw)) => true,
-                    (Outcome::PerpetualWin, Some(Outcome::PerpetualLoss)) => true,
-                    // No move avoids the forced perpetual check; any move
-                    // that does not lose by mate sooner is equally optimal.
-                    (Outcome::PerpetualLoss, Some(Outcome::PerpetualWin)) => true,
-                    _ => false,
-                }
+            .map(|mv| (mv, self.lookup(&apply(pos, mv))))
+            .collect();
+        // Extremal successor DTM for win/loss positions.
+        let extremal = match outcome {
+            Outcome::Win(_) => moves
+                .iter()
+                .filter_map(|&(_, o)| match o {
+                    Some(Outcome::Loss(nd)) => Some(nd),
+                    _ => None,
+                })
+                .min(),
+            Outcome::Loss(_) => moves
+                .iter()
+                .filter_map(|&(_, o)| match o {
+                    Some(Outcome::Win(nd)) => Some(nd),
+                    _ => None,
+                })
+                .max(),
+            _ => None,
+        };
+        moves
+            .into_iter()
+            .filter(|&(_, next_outcome)| match (outcome, next_outcome) {
+                (Outcome::Win(_), Some(Outcome::Loss(nd))) => Some(nd) == extremal,
+                (Outcome::Loss(_), Some(Outcome::Win(nd))) => Some(nd) == extremal,
+                (Outcome::Draw, Some(Outcome::Draw)) => true,
+                (Outcome::PerpetualWin, Some(Outcome::PerpetualLoss)) => true,
+                // No move avoids the forced perpetual check; any move
+                // that does not lose by mate sooner is equally optimal.
+                (Outcome::PerpetualLoss, Some(Outcome::PerpetualWin)) => true,
+                _ => false,
             })
+            .map(|(mv, _)| mv)
             .collect()
     }
 }

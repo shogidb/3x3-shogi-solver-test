@@ -475,8 +475,9 @@ fn v4_exact_dtm_fixed_point_and_playout_gggg() {
     // suggests. Example (GGGG): 1K1/1G1/g1k b 2g is a v4 Loss(18)
     // whose successors are mate Win(3..=9) and one perpetual Win(21)
     // -- no Win(17) successor exists, so a "move to DTM-1" filter
-    // (Solution::best_moves, and the same filter in docs/app.js)
-    // yields no move there at all. The invariants below are the
+    // would yield no move there at all. Solution::best_moves (and
+    // the docs/app.js highlight) therefore select by extremal
+    // successor DTM instead; see the assertions below. The invariants below are the
     // ones that do hold; the exact GGGG counts of positions where
     // the DTM-1 successor is absent are pinned as an oracle so any
     // change in perpetual-DTM semantics shows up here deliberately.
@@ -580,7 +581,33 @@ fn v4_exact_dtm_fixed_point_and_playout_gggg() {
     assert_eq!(wins_tight, wins);
     assert_eq!(losses_tight, losses - 3);
 
-    // Deterministic best-move (DTM-1) playout from every decisive
+    // best_moves must be non-empty at every non-terminal position,
+    // including the 3 history-shortened losses above, where it must
+    // pick the extremal (maximum-DTM) successor: Loss(18) example
+    // 1K1/1G1/g1k b 2g has a unique best move, to the Win(21)
+    // perpetual successor, not to any mate Win(<=9).
+    for &k in &loaded.keys {
+        let pos = Position::from_key(k);
+        match loaded.lookup(&pos).unwrap() {
+            Outcome::Loss(0) => assert!(loaded.best_moves(&pos).is_empty()),
+            _ => assert!(
+                !loaded.best_moves(&pos).is_empty(),
+                "empty best_moves at {}",
+                pos.to_sfen()
+            ),
+        }
+    }
+    let example = Position::from_sfen("1K1/1G1/g1k b 2g").unwrap();
+    assert_eq!(loaded.lookup(&example), Some(Outcome::Loss(18)));
+    let best = loaded.best_moves(&example);
+    assert_eq!(best.len(), 1, "unique extremal defence at {}", example.to_sfen());
+    assert_eq!(
+        loaded.lookup(&apply(&example, best[0])),
+        Some(Outcome::Win(21)),
+        "extremal defence reaches the Win(21) successor"
+    );
+
+    // Deterministic DTM-1 playout from every decisive
     // position: while a DTM-1 move exists, DTM drops by exactly one
     // ply per move and no prefix is adjudicated a repetition draw /
     // continuous-check loss. A playout either reaches terminal
@@ -614,19 +641,27 @@ fn v4_exact_dtm_fixed_point_and_playout_gggg() {
                 completed += 1;
                 break;
             }
-            let best = loaded.best_moves(&pos);
-            if best.is_empty() {
+            // Tight (DTM-1) move, selected directly: best_moves is
+            // extremal-successor based and deliberately continues
+            // past history-shortened positions instead of stopping.
+            let tight = legal_moves(&pos).into_iter().find(|&mv| {
+                matches!(
+                    loaded.lookup(&apply(&pos, mv)),
+                    Some(Outcome::Win(x) | Outcome::Loss(x)) if x == remaining - 1
+                )
+            });
+            let Some(tight) = tight else {
                 stopped += 1;
                 break;
-            }
-            let next = apply(&pos, best[0]);
+            };
+            let next = apply(&pos, tight);
             history.push((pos.key(), pos.turn, in_check(&next, next.turn)));
             let mut adjudicated = history.clone();
             adjudicated.push((next.key(), next.turn, false));
             assert_eq!(
                 adjudicate_repetition(&adjudicated),
                 Repetition::None,
-                "best-move playout from {} repeats illegally at ply {} ({})",
+                "DTM-1 playout from {} repeats illegally at ply {} ({})",
                 start.to_sfen(),
                 ply + 1,
                 next.to_sfen()

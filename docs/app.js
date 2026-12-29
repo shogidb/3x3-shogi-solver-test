@@ -544,10 +544,26 @@ if (typeof document !== "undefined") {
     const movesDiv = $("moves");
     movesDiv.innerHTML = "";
     const positions = [...history.map((h) => h.pos), current];
-    for (const mv of legalMoves(current)) {
+    const moveInfos = legalMoves(current).map((mv) => {
       const next = apply(current, mv);
-      const nextResult = lookup(next);
-      const rep = gameResult ? null : repetitionKind(positions, next);
+      return { mv, next, nextResult: lookup(next), rep: gameResult ? null : repetitionKind(positions, next) };
+    });
+    // Optimal = extremal successor DTM (fastest win / slowest loss),
+    // not successor DTM == result.dtm - 1: that recurrence fails for
+    // history-shortened perpetual losses (no DTM-1 successor exists)
+    // and for mate wins with a faster perpetual-loss successor.
+    // Mirrors Solution::best_moves in src/lib.rs.
+    let extremalDtm = null;
+    if (result && (result.outcome === "win" || result.outcome === "loss")) {
+      const want = result.outcome === "win" ? "loss" : "win";
+      for (const { nextResult, rep } of moveInfos) {
+        if (rep || !nextResult || nextResult.outcome !== want) continue;
+        if (extremalDtm === null ||
+            (result.outcome === "win" ? nextResult.dtm < extremalDtm : nextResult.dtm > extremalDtm))
+          extremalDtm = nextResult.dtm;
+      }
+    }
+    for (const { mv, next, nextResult, rep } of moveInfos) {
       const btn = document.createElement("button");
       if (rep === "illegal") {
         btn.textContent = `${moveToUsi(mv)} → illegal (continuous-check repetition)`;
@@ -576,8 +592,8 @@ if (typeof document !== "undefined") {
           : moveToUsi(mv);
         if (!gameResult && result && nextResult) {
           const optimal =
-            (result.outcome === "win" && nextResult.outcome === "loss" && nextResult.dtm === result.dtm - 1) ||
-            (result.outcome === "loss" && nextResult.outcome === "win" && nextResult.dtm === result.dtm - 1) ||
+            (result.outcome === "win" && nextResult.outcome === "loss" && nextResult.dtm === extremalDtm) ||
+            (result.outcome === "loss" && nextResult.outcome === "win" && nextResult.dtm === extremalDtm) ||
             (result.outcome === "draw" && nextResult.outcome === "draw") ||
             (result.outcome === "perpetual-win" && nextResult.outcome === "perpetual-loss") ||
             (result.outcome === "perpetual-loss" && nextResult.outcome === "perpetual-win");

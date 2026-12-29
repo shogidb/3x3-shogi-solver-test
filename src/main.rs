@@ -132,14 +132,22 @@ fn main() {
                     .expect("load tablebase");
             let out = args.get(3).expect("output tb");
             let start = Instant::now();
-            let dtm = perpetual_dtm(&solution);
+            let dtm = exact_dtm_all(&solution);
             let (pwin, ploss, _) = solution.perpetual_counts();
-            let max_perp = dtm.iter().max().copied().unwrap_or(-1);
+            let max_perp = (0..solution.len())
+                .filter(|&i| solution.value[i] == 0 && solution.perpetual[i] != 0)
+                .map(|i| dtm[i])
+                .max()
+                .unwrap_or(-1);
+            let shortened = (0..solution.len())
+                .filter(|&i| solution.value[i] != 0 && dtm[i] < solution.dtm[i])
+                .count();
+            let max_exact = dtm.iter().max().copied().unwrap_or(-1);
             solution
                 .save_compact_v4(std::path::Path::new(out), &dtm)
                 .expect("save v4");
             println!(
-                "upgraded {} pwin {pwin} ploss {ploss} max_perpetual_dtm {max_perp} time {:.3}s",
+                "upgraded {} pwin {pwin} ploss {ploss} max_perpetual_dtm {max_perp} shortened_mate {shortened} max_exact_dtm {max_exact} time {:.3}s",
                 material_to_str(solution.material),
                 start.elapsed().as_secs_f64()
             );

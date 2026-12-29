@@ -24,7 +24,7 @@
 //!   SH33_BENCH_SIGS=BGSP,SSPP SH33_BENCH_REPS=1 cargo bench --bench oracle_bench
 
 use shogi33_solver::{
-    material_from_str, perpetual_dtm, solve, Outcome, Position, Solution,
+    material_from_str, exact_dtm, perpetual_dtm, solve, Outcome, Position, Solution,
 };
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -115,7 +115,7 @@ fn main() {
                 std::process::id()
             ));
             let t = Instant::now();
-            sol.save_compact_v4(&path, &pdtm).unwrap();
+            sol.save_compact_v4(&path, &exact_dtm(&sol, &pdtm)).unwrap();
             t_save.push(t.elapsed());
             let bytes = std::fs::metadata(&path).unwrap().len();
             assert_eq!(&std::fs::read(&path).unwrap()[..8], b"SH33C004", "{sig} v4 magic");

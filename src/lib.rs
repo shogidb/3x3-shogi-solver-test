@@ -1133,9 +1133,11 @@ impl Solution {
     ///   most DTM - 1, the best in DTM + 1 or DTM + 3 (rarely
     ///   DTM + 5/+7), so no DTM - 1 successor exists and the old
     ///   filter returned no move at all;
-    /// - a mate win with a perpetual-loss successor faster than
-    ///   DTM - 1: the extremal move wins by continuous check sooner
-    ///   than the mate DTM states.
+    /// - (in a v3/mate-DTM solution) a mate win with a
+    ///   perpetual-loss successor faster than DTM - 1: the extremal
+    ///   move wins by continuous check sooner than the mate DTM
+    ///   states. In v4 exact DTM (`exact_dtm_all`) this case is
+    ///   already folded into the stored DTM.
     /// In both cases the extremal-successor move is the
     /// history-optimal one (verified by exact history-game search
     /// on the signatures checked in the census report), and the
@@ -2627,24 +2629,26 @@ impl Solution {
         self.save_compact_impl(path, None)
     }
 
-    /// Compact format v4 (`SH33C004`): like v3, but perpetual
-    /// win/loss positions carry their exact DTM (see
-    /// `perpetual_dtm`) encoded as code = DTM + 3, exactly like
-    /// mate wins/losses; codes 1 and 2 are unused. The conclusion
-    /// is simply "wins in N plies"; continuous-check illegality is
-    /// a property of a move in a game history, not of a position.
+    /// Compact format v4 (`SH33C004`): every decisive position
+    /// carries its exact fresh-position DTM (see `exact_dtm_all`:
+    /// perpetual positions by history-game search, mate positions
+    /// shortened where continuous check ends the game sooner than
+    /// mate) encoded as code = DTM + 3; codes 1 and 2 are unused.
+    /// The conclusion is simply "wins in N plies";
+    /// continuous-check illegality is a property of a move in a
+    /// game history, not of a position.
     pub fn save_compact_v4(
         &self,
         path: &std::path::Path,
-        perpetual_dtm: &[i16],
+        exact_dtm: &[i16],
     ) -> std::io::Result<()> {
-        self.save_compact_impl(path, Some(perpetual_dtm))
+        self.save_compact_impl(path, Some(exact_dtm))
     }
 
     fn save_compact_impl(
         &self,
         path: &std::path::Path,
-        perpetual_dtm: Option<&[i16]>,
+        exact_dtm: Option<&[i16]>,
     ) -> std::io::Result<()> {
         use std::io::Write;
         fn write_varint(buf: &mut Vec<u8>, mut v: u128) {
@@ -2780,7 +2784,7 @@ impl Solution {
                 prev = self.keys[i];
                 let code: u128 = match self.value[i] {
                     0 => match self.perpetual[i] {
-                        1 | -1 => match perpetual_dtm {
+                        1 | -1 => match exact_dtm {
                             Some(dtm) => dtm[i] as u128 + 3,
                             None => {
                                 if self.perpetual[i] == 1 {
@@ -2793,8 +2797,13 @@ impl Solution {
                         _ => 0,
                     },
                     // code = dtm + 3 (dtm 0 loss must not collide with
-                    // code 2); win dtm is odd, loss dtm even.
-                    _ => self.dtm[i] as u128 + 3,
+                    // code 2); win dtm is odd, loss dtm even. In v4
+                    // this is the exact DTM, which may be smaller
+                    // than the mate DTM (continuous-check shortcut).
+                    _ => match exact_dtm {
+                        Some(dtm) => dtm[i] as u128 + 3,
+                        None => self.dtm[i] as u128 + 3,
+                    },
                 };
                 write_varint(&mut code_stream, code);
             }
@@ -2808,7 +2817,7 @@ impl Solution {
         let mut buf = Vec::with_capacity(
             24 + keys_lo.len() + keys_hi.len() + codes_lo.len() + codes_hi.len(),
         );
-        buf.extend_from_slice(if perpetual_dtm.is_some() { b"SH33C004" } else { b"SH33C003" });
+        buf.extend_from_slice(if exact_dtm.is_some() { b"SH33C004" } else { b"SH33C003" });
         buf.extend_from_slice(&self.material);
         buf.push(0);
         buf.extend_from_slice(&(self.keys.len() as u64).to_le_bytes());
@@ -3162,7 +3171,11 @@ fn classify_perpetual_with(
 /// genuine-draw positions as terminals from the retrograde/parity
 /// solution. The history game is finite (each position occurs at
 /// most three times before the game ends or the move is illegal),
-/// so this is exact, not a bound. Returns one entry per stored
+/// so this is exact for the history game in which mate positions
+/// are terminals at their mate DTM. The fresh-position value can
+/// be smaller when the attacker exits through a mate position
+/// whose exact DTM beats its mate DTM; `exact_dtm_all` accounts
+/// for that. Returns one entry per stored
 /// key: DTM in plies for perpetual positions, -1 otherwise. DTM
 /// parity matches mate DTM (odd = side to move wins), because the
 /// attacker wins on their own move or by the defender having no
@@ -3173,6 +3186,18 @@ fn classify_perpetual_with(
 /// open-addressing memo table, one attacker at a time; the naive
 /// Vec<u128> memo OOMs on the largest 5-piece signatures.
 pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
+    perpetual_dtm_with_mate_dtm(solution, None)
+}
+
+/// Like `perpetual_dtm`, but mate positions reached in the history
+/// search are terminals at their *exact* DTM (see `exact_dtm`)
+/// rather than their mate-only DTM. The two differ where a mate
+/// win can instead win sooner by continuous check; using the
+/// mate-only value there would make perpetual DTMs upper bounds.
+pub fn perpetual_dtm_with_mate_dtm(
+    solution: &Solution,
+    mate_dtm: Option<&[i16]>,
+) -> Vec<i16> {
     const INF: i32 = 1_000_000_000;
 
     // Full (non-canonical) residual positions, as in
@@ -3515,6 +3540,7 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         memo: Memo,
         memo_cap: Option<usize>,
         exact: bool,
+        mate_dtm: Option<&'a [i16]>,
     }
     impl Search<'_> {
         /// (value, dtm, perpetual) of a full position, via canonical key.
@@ -3530,7 +3556,10 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                 .expect("position in solved space") as usize;
             (
                 self.solution.value[idx],
-                self.solution.dtm[idx],
+                match self.mate_dtm {
+                    Some(d) if self.solution.value[idx] != 0 => d[idx],
+                    _ => self.solution.dtm[idx],
+                },
                 self.solution.perpetual[idx],
             )
         }
@@ -4159,12 +4188,19 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
                             .ok()
                             .and_then(|v| v.parse().ok()),
                         exact: std::env::var_os("SH33_PERP_EXACT").is_some(),
+                        mate_dtm,
                     };
                     // Checkpoint/resume: SH33_PERP_CHECKPOINT=<path>
                     // appends "attacker index dtm" per finished root
                     // (flush+sync each); on restart, finished roots
                     // are skipped. A torn final line is ignored.
-                    let ckpt_path = std::env::var_os("SH33_PERP_CHECKPOINT");
+                    // Checkpointed roots are only valid for the mate-DTM
+                    // terminals they were computed with.
+                    let ckpt_path = if mate_dtm.is_none() {
+                        std::env::var_os("SH33_PERP_CHECKPOINT")
+                    } else {
+                        None
+                    };
                     let mut ckpt_done: std::collections::HashMap<usize, i32> =
                         std::collections::HashMap::new();
                     if let Some(p) = &ckpt_path {
@@ -4353,6 +4389,295 @@ pub fn perpetual_dtm(solution: &Solution) -> Vec<i16> {
         }
     }
     out
+}
+
+
+/// All legal positions `p` with a legal move `p -> pos`
+/// (predecessors / unmoves), in the full (non-canonical) space.
+///
+/// Candidates are constructed by reversing each possible last move
+/// (board move with/without capture and promotion, or drop) and
+/// then verified by forward legality, so the result is sound by
+/// construction; completeness is by case analysis on the last
+/// move and is tested exhaustively against forward generation.
+/// This enables sparse reverse propagation from a small set of
+/// positions without building a reverse edge list for the whole
+/// space (482M edges for the largest 6-piece signature).
+pub fn predecessors(pos: &Position) -> Vec<Position> {
+    let mover = 1 - pos.turn;
+    let mut out: Vec<Position> = Vec::new();
+    let mut seen: std::collections::HashSet<u128> = std::collections::HashSet::new();
+    let mut consider = |p: Position, mv: Move, out: &mut Vec<Position>| {
+        if !is_legal_position(&p) {
+            return;
+        }
+        // Direct legality of the reversed move (equivalent to
+        // `legal_moves(&p).contains(&mv)`, tested exhaustively;
+        // much cheaper than generating every move per candidate).
+        // King safety of the mover in `pos` follows from `pos`
+        // being a legal position (side not to move not in check).
+        let legal = match mv.from {
+            Some(from) => {
+                let c = p.board[from];
+                let occupancy = p.occupancy(SENTE) | p.occupancy(GOTE);
+                attack_mask_with_occupancy(&p, from, occupancy) & (1 << mv.to) != 0
+                    && !(p.board[mv.to] != 0 && cell_kind(p.board[mv.to]) == KING)
+                    && {
+                        let can_promote = promotable(mv.kind)
+                            && !cell_promoted(c)
+                            && (in_promotion_zone(mover, from)
+                                || in_promotion_zone(mover, mv.to));
+                        let must_promote = promotable(mv.kind)
+                            && !cell_promoted(c)
+                            && is_dead_square(mv.kind, mover, mv.to);
+                        if must_promote {
+                            mv.promote
+                        } else {
+                            !mv.promote || can_promote
+                        }
+                    }
+            }
+            None => {
+                p.board[mv.to] == 0
+                    && !is_dead_square(mv.kind, mover, mv.to)
+                    && !(mv.kind == PAWN
+                        && (0..3).any(|rank| {
+                            let c = p.board[rank * 3 + file_of(mv.to) as usize];
+                            c != 0
+                                && cell_kind(c) == PAWN
+                                && cell_owner(c) == mover
+                                && !cell_promoted(c)
+                        }))
+                    && !(mv.kind == PAWN
+                        && in_check(pos, pos.turn)
+                        && !has_legal_move(pos, 1))
+            }
+        };
+        if !legal {
+            return;
+        }
+        debug_assert_eq!(apply(&p, mv), *pos);
+        if seen.insert(p.key()) {
+            out.push(p);
+        }
+    };
+    for to in 0..9usize {
+        let c = pos.board[to];
+        if c == 0 || cell_owner(c) != mover {
+            continue;
+        }
+        let kind = cell_kind(c);
+        let promoted = cell_promoted(c);
+        if promoted && !promotable(kind) {
+            continue;
+        }
+        // Drop: the piece was in the mover's hand, `to` was empty.
+        if !promoted && kind != KING {
+            let mut p = *pos;
+            p.turn = mover;
+            p.board[to] = 0;
+            p.hands[mover as usize][(kind - 1) as usize] += 1;
+            if p.hands[mover as usize][(kind - 1) as usize]
+                <= MATERIAL_CAPS[(kind - 1) as usize]
+            {
+                consider(p, Move { from: None, to, kind, promote: false }, &mut out);
+            }
+        }
+        // Board move: `from` is empty in `pos`.
+        let src_promoted_options: &[bool] = if promoted {
+            if promotable(kind) {
+                &[true, false]
+            } else {
+                &[true]
+            }
+        } else {
+            &[false]
+        };
+        for from in 0..9usize {
+            if from == to || pos.board[from] != 0 {
+                continue;
+            }
+            for &src_promoted in src_promoted_options {
+                let mv = Move {
+                    from: Some(from),
+                    to,
+                    kind,
+                    promote: promoted && !src_promoted,
+                };
+                // No capture.
+                let mut p = *pos;
+                p.turn = mover;
+                p.board[to] = 0;
+                p.board[from] = cell(kind, mover, src_promoted);
+                consider(p, mv, &mut out);
+                // Capture: the captured piece is in the mover's
+                // hand in `pos`, and stood on `to` in `p`.
+                for ck in ROOK..=PAWN {
+                    if pos.hands[mover as usize][(ck - 1) as usize] == 0 {
+                        continue;
+                    }
+                    for cp in [false, true] {
+                        if cp && !promotable(ck) {
+                            continue;
+                        }
+                        let mut p = *pos;
+                        p.turn = mover;
+                        p.hands[mover as usize][(ck - 1) as usize] -= 1;
+                        p.board[to] = cell(ck, pos.turn, cp);
+                        p.board[from] = cell(kind, mover, src_promoted);
+                        consider(p, mv, &mut out);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Exact fresh-position DTM for every decisive position, given
+/// exact perpetual DTMs (`perpetual_dtm` output).
+///
+/// Mate DTM alone is only an upper bound on the fresh value: a
+/// mate win may have a move to a perpetual-loss successor that
+/// ends the game sooner by continuous check (29,032 such seed
+/// positions over the 4- and 5-piece tablebases, gap 2..52
+/// plies), and the shortening propagates backwards through mate
+/// losses (defender's slowest successor may shorten) and mate
+/// wins (a shortened mate-loss successor). The exact DTM D
+/// satisfies, for mate positions,
+///   win:  D(p) = 1 + min D(q) over losing successors q
+///         (mate losses and perpetual losses alike),
+///   loss: D(p) = 1 + max D(q) over successors q,
+/// and D = perpetual DTM on perpetual positions, -1 on genuine
+/// draws. The mate recurrence is exact, not merely a bound:
+/// history accumulated inside the mate region consists of
+/// mate-classified positions, disjoint from the residual region
+/// where repetition can occur, and D strictly decreases along
+/// optimal mate-region play, so no repetition can intervene
+/// before the game ends; entering the residual region, the extra
+/// mate-region history cannot complete a repetition either.
+///
+/// Computed by sparse reverse propagation from the seed wins
+/// (predecessors of perpetual losses), so the cost is
+/// proportional to the shortened set, not the whole space.
+/// Returns one entry per stored key.
+pub fn exact_dtm(solution: &Solution, perpetual_dtm: &[i16]) -> Vec<i16> {
+    let n = solution.len();
+    let mut exact: Vec<i16> = (0..n)
+        .map(|i| match solution.value[i] {
+            0 => {
+                if solution.perpetual[i] != 0 {
+                    perpetual_dtm[i]
+                } else {
+                    -1
+                }
+            }
+            _ => solution.dtm[i],
+        })
+        .collect();
+    let index = KeyIndex::build_with(n, |i| solution.keys[i]);
+    let idx_of = |pos: &Position| -> Option<usize> {
+        let key = if solution.canonical {
+            canonical_key(pos)
+        } else {
+            pos.key()
+        };
+        index
+            .get(key, |i| solution.keys[i as usize])
+            .map(|i| i as usize)
+    };
+    // Work queue of positions whose exact DTM just decreased.
+    let mut queue: Vec<usize> = Vec::new();
+    let mut in_queue = vec![false; n];
+    let mut push = |i: usize, queue: &mut Vec<usize>, in_queue: &mut Vec<bool>| {
+        if !in_queue[i] {
+            in_queue[i] = true;
+            queue.push(i);
+        }
+    };
+    // Seeds: mate wins with a faster perpetual-loss successor.
+    for i in 0..n {
+        if solution.value[i] != 0 || solution.perpetual[i] != -1 {
+            continue;
+        }
+        let q = Position::from_key(solution.keys[i]);
+        let candidate = perpetual_dtm[i] + 1;
+        for p in predecessors(&q) {
+            if let Some(pi) = idx_of(&p) {
+                if solution.value[pi] == 1 && candidate < exact[pi] {
+                    exact[pi] = candidate;
+                    push(pi, &mut queue, &mut in_queue);
+                }
+            }
+        }
+    }
+    while let Some(x) = queue.pop() {
+        in_queue[x] = false;
+        let q = Position::from_key(solution.keys[x]);
+        for p in predecessors(&q) {
+            let Some(pi) = idx_of(&p) else { continue };
+            match solution.value[pi] {
+                // Predecessor of a shortened loss may win sooner.
+                1 if solution.value[x] == -1 || solution.perpetual[x] == -1 => {
+                    let candidate = exact[x] + 1;
+                    if candidate < exact[pi] {
+                        exact[pi] = candidate;
+                        push(pi, &mut queue, &mut in_queue);
+                    }
+                }
+                // Predecessor of a shortened win may lose sooner:
+                // recompute the defender's slowest successor.
+                -1 if solution.value[x] == 1 => {
+                    let worst = legal_moves(&p)
+                        .iter()
+                        .filter_map(|&mv| idx_of(&apply(&p, mv)))
+                        .map(|si| exact[si])
+                        .max();
+                    if let Some(worst) = worst {
+                        let candidate = worst + 1;
+                        if candidate < exact[pi] {
+                            exact[pi] = candidate;
+                            push(pi, &mut queue, &mut in_queue);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    exact
+}
+
+/// Exact fresh-position DTM for every decisive position, solving
+/// the mutual dependence between perpetual DTMs (whose history
+/// search uses mate positions as terminals) and exact mate DTMs
+/// (which depend on perpetual DTMs) by monotone decreasing
+/// iteration from the mate-DTM upper bounds. Each round can only
+/// decrease values, which are bounded below, so this terminates;
+/// in practice the first perpetual computation is already stable
+/// on the signatures checked (see tests/exact_dtm.rs), but the
+/// iteration is what makes the result exact rather than an upper
+/// bound if it is not.
+pub fn exact_dtm_all(solution: &Solution) -> Vec<i16> {
+    let mut mate: Option<Vec<i16>> = None;
+    let mut round = 0;
+    loop {
+        round += 1;
+        let pdtm = perpetual_dtm_with_mate_dtm(solution, mate.as_deref());
+        let exact = exact_dtm(solution, &pdtm);
+        if let Some(prev) = &mate {
+            let changed = prev.iter().zip(&exact).filter(|(a, b)| a != b).count();
+            eprintln!("[exact-dtm] round {round} changed {changed}");
+        }
+        let stable = match &mate {
+            Some(prev) => *prev == exact,
+            None => false,
+        };
+        if stable {
+            return exact;
+        }
+        mate = Some(exact);
+    }
 }
 
 /// All material signatures with `total` non-king pieces within the

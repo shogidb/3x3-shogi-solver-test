@@ -82,16 +82,23 @@ Standard shogi rules on a 3×3 board:
   move, leaving 4,091 genuine draws. Mutual continuous check (both players
   checking forever) is assumed not to occur, without proof; any such
   position would be classified as a draw. `adjudicate_repetition` also
-  adjudicates an actual game history. Positions won this way still
-  have an exact distance to the end of the game (plies to mate, to
-  the defender having no legal move, or to the winning repetition,
-  attacker minimising and defender maximising): it is computed by
-  memoised search over the history game (`perpetual_dtm`), which is
-  finite because each position occurs at most three times before
-  the game ends or the completing move is illegal. The conclusion
-  for such a position is simply "wins in N plies"; illegality is a
-  property of a move in a game history, shown in the UI when that
-  moment arrives.
+  adjudicates an actual game history. Every decisive position has
+  an exact distance to the end of the game for the fresh position
+  (plies to mate, to the defender having no legal move, or to the
+  winning repetition, attacker minimising and defender
+  maximising). For perpetual positions it is computed by memoised
+  search over the history game (`perpetual_dtm`), which is finite
+  because each position occurs at most three times before the game
+  ends or the completing move is illegal. Mate DTM alone is only an
+  upper bound on this value: a mate win may instead win sooner by
+  continuous check (a move to a perpetual-loss successor), and the
+  shortening propagates through mate losses and wins; perpetual
+  DTMs in turn shorten when the history search exits through such
+  a mate position. `exact_dtm_all` solves the mutual dependence by
+  monotone iteration, and v4 tablebases store this exact DTM for
+  every decisive position. The conclusion for such a position is
+  simply "wins in N plies"; illegality is a property of a move in a
+  game history, shown in the UI when that moment arrives.
 
 Background: 9-masu shogi (Aono Teruichi) uses a 3×3 board, three chosen
 pieces per side, 40 initial patterns, promotion on the enemy home rank,

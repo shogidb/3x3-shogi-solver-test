@@ -1955,8 +1955,9 @@ pub fn perpetual_dtm_with_mate_dtm(
     solution: &Solution,
     mate_dtm: Option<&[i16]>,
 ) -> Vec<i16> {
-    // Checkpointing is only valid for the mate-DTM terminals of
-    // round 1 (mate_dtm None); later rounds never read or write it.
+    // The env checkpoint path is the round-1 file; later rounds
+    // derive `<path>.filtered` inside exact_dtm_all instead of
+    // reading the env var here.
     let ckpt = if mate_dtm.is_none() {
         std::env::var_os("SH33_PERP_CHECKPOINT").map(std::path::PathBuf::from)
     } else {
@@ -2015,6 +2016,22 @@ const PERP_CHECKPOINT_VERSION: u32 = 1;
 /// classification. Keys are included so an enumeration-order
 /// change cannot alias indices onto different positions.
 fn checkpoint_input_hash(solution: &Solution) -> u64 {
+    checkpoint_input_hash_for(solution, None, None)
+}
+
+/// Input hash for a later-round (filtered/legacy) checkpoint:
+/// the round-1 hash plus everything else the root values depend
+/// on -- the mate terminals actually used and, for filtered F,
+/// the changed-mate mask that selected the roots. A checkpoint
+/// is resumed only when this hash matches exactly, so values
+/// computed under different terminals are never adopted. With
+/// `mate_dtm`/`changed_mate` both `None` this is exactly the
+/// round-1 hash, keeping existing round-1 checkpoints valid.
+fn checkpoint_input_hash_for(
+    solution: &Solution,
+    mate_dtm: Option<&[i16]>,
+    changed_mate: Option<&[u64]>,
+) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |x: u64| {
         h ^= x;
@@ -2034,6 +2051,21 @@ fn checkpoint_input_hash(solution: &Solution) -> u64 {
                 ^ ((solution.dtm[i] as i64 as u64) << 8)
                 ^ ((solution.perpetual[i] as i64 as u64) << 24),
         );
+    }
+    if let Some(mate) = mate_dtm {
+        mix(0x6d61_7465_5f74_6572); // "mate_ter"
+        for i in 0..solution.len() {
+            if solution.value[i] != 0 {
+                mix(mate[i] as i64 as u64);
+            }
+        }
+    }
+    if let Some(changed) = changed_mate {
+        mix(0x6368_616e_6765_645f); // "changed_"
+        mix(changed.len() as u64);
+        for &w in changed {
+            mix(w);
+        }
     }
     h
 }
@@ -2084,8 +2116,8 @@ fn write_checkpoint_header(path: &std::path::Path, header: &str) {
 fn load_checkpoint(
     solution: &Solution,
     path: &std::path::Path,
+    hash: u64,
 ) -> (u64, std::collections::HashMap<(u8, usize), i32>) {
-    let hash = checkpoint_input_hash(solution);
     let header = checkpoint_header(solution, hash);
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
@@ -2202,13 +2234,11 @@ fn perpetual_dtm_filtered(
     checkpoint: Option<&std::path::Path>,
 ) -> (Vec<(usize, i16)>, FilterStats) {
     const INF: i32 = 1_000_000_000;
-    // Checkpointed roots are only valid for the mate-DTM
-    // terminals they were computed with (round 1); a filtered or
-    // later-round call must never read or write one.
-    assert!(
-        checkpoint.is_none() || (mate_dtm.is_none() && changed_mate.is_none()),
-        "checkpoint requires round-1 mate terminals"
-    );
+    // Checkpointed roots are valid only for the exact inputs
+    // they were computed with; the checkpoint hash binds the
+    // mate terminals and changed mask (see
+    // checkpoint_input_hash_for), and load_checkpoint renames
+    // any file whose header does not match.
     assert!(
         changed_mate.is_none() || mate_dtm.is_some(),
         "filtered F requires mate terminals"
@@ -2216,7 +2246,11 @@ fn perpetual_dtm_filtered(
     // Validate once, before the attacker loop: header/hash/line
     // checks and stale renaming happen exactly once per call.
     let (ckpt_hash, ckpt_done_all) = match checkpoint {
-        Some(p) => load_checkpoint(solution, p),
+        Some(p) => load_checkpoint(
+            solution,
+            p,
+            checkpoint_input_hash_for(solution, mate_dtm, changed_mate),
+        ),
         None => (0, std::collections::HashMap::new()),
     };
 
@@ -4318,7 +4352,7 @@ mod tests {
                 std::process::id()
             ));
             std::fs::write(&path, format!("{header}\n{body}")).unwrap();
-            let (_, done) = load_checkpoint(&sol, &path);
+            let (_, done) = load_checkpoint(&sol, &path, hash);
             if tag == "valid" {
                 assert_eq!(done.get(&(attacker, root)), Some(&good_v));
             } else {

@@ -306,10 +306,15 @@ pub fn exact_dtm_all(solution: &Solution) -> Vec<i16> {
     exact_dtm_all_with_checkpoint(solution, ckpt.as_deref())
 }
 
-/// Like `exact_dtm_all`, but the round-1 checkpoint path is
-/// explicit instead of read from `SH33_PERP_CHECKPOINT` (the
-/// test seam; see `perpetual_dtm_with_checkpoint`). Later
-/// worklist/legacy rounds never touch the checkpoint.
+/// Like `exact_dtm_all`, but the checkpoint path is explicit
+/// instead of read from `SH33_PERP_CHECKPOINT` (the test seam;
+/// see `perpetual_dtm_with_checkpoint`). Round 1 checkpoints
+/// to `checkpoint` itself; later worklist/legacy rounds
+/// checkpoint to `<checkpoint>.filtered`, bound by input hash
+/// to that round's mate terminals (and changed mask), so a
+/// restart mid-round resumes its roots instead of redoing the
+/// round. Resume reconstructs the round inputs deterministically
+/// from the round-1 checkpoint.
 pub fn exact_dtm_all_with_checkpoint(
     solution: &Solution,
     checkpoint: Option<&std::path::Path>,
@@ -323,18 +328,29 @@ pub fn exact_dtm_all_with_checkpoint(
 /// Legacy joint iteration: full F + full G every round until the
 /// mate entries stop changing. Kept verbatim behind
 /// `SH33_EXACT_DTM_NO_WORKLIST` for same-binary A/B and rollback.
+fn filtered_checkpoint_path(
+    checkpoint: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    checkpoint.map(|p| std::path::PathBuf::from(format!("{}.filtered", p.display())))
+}
+
 pub(crate) fn exact_dtm_all_legacy(
     solution: &Solution,
     checkpoint: Option<&std::path::Path>,
 ) -> Vec<i16> {
     let mut mate: Option<Vec<i16>> = None;
     let mut round = 0;
+    let filtered_ckpt = filtered_checkpoint_path(checkpoint);
     loop {
         round += 1;
         let pdtm = perpetual_dtm_with_mate_dtm_checkpoint(
             solution,
             mate.as_deref(),
-            if mate.is_none() { checkpoint } else { None },
+            if mate.is_none() {
+                checkpoint
+            } else {
+                filtered_ckpt.as_deref()
+            },
         );
         let exact = exact_dtm(solution, &pdtm);
         if let Some(prev) = &mate {
@@ -384,13 +400,18 @@ pub(crate) fn exact_dtm_all_worklist(
     }
     let mut total = FilterStats::default();
     let mut batches = 0usize;
+    let filtered_ckpt = filtered_checkpoint_path(checkpoint);
     loop {
         if !any_changed {
             break;
         }
         batches += 1;
-        let (updates, stats) =
-            perpetual_dtm_filtered(solution, Some(&exact), Some(&changed), None);
+        let (updates, stats) = perpetual_dtm_filtered(
+            solution,
+            Some(&exact),
+            Some(&changed),
+            filtered_ckpt.as_deref(),
+        );
         total.seeds += stats.seeds;
         total.affected += stats.affected;
         total.residual += stats.residual;

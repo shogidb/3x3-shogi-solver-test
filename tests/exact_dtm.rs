@@ -524,9 +524,10 @@ fn predecessors_match_forward_generation_rbnp() {
 
 // ---- Checkpoint/resume equivalence and rejection ----
 //
-// The checkpoint stores round-1 perpetual roots only; later
-// exact_dtm_all rounds (worklist filtered F / legacy) never read
-// it. These tests use the explicit-path seam
+// Round 1 stores perpetual roots in the checkpoint itself;
+// later exact_dtm_all rounds (worklist filtered F / legacy)
+// store theirs in `<path>.filtered`, bound by input hash to
+// that round's terminals. These tests use the explicit-path seam
 // (exact_dtm_all_with_checkpoint / perpetual_dtm_with_checkpoint)
 // and never touch SH33_PERP_CHECKPOINT: env vars are
 // process-global and cargo test runs tests in parallel, so
@@ -731,4 +732,80 @@ fn checkpoint_torn_tail_and_rejection_gggg() {
     }
 
     ckpt_cleanup(&path);
+}
+
+#[test]
+fn checkpoint_filtered_round_resume_sspp() {
+    // The worklist filtered round (batch >= 1) must checkpoint its
+    // roots too, in `<path>.filtered`, bound to that batch's exact
+    // inputs (mate terminals + changed mask). A VM restart
+    // mid-filtered-round must resume those roots instead of
+    // restarting the round from scratch (the RRGLPP stall).
+    // SSPP has real worklist batches (joint-shortened 92).
+    let sol = solve(material_from_str("SSPP").unwrap());
+    let oracle = exact_dtm_all_with_checkpoint(&sol, None);
+
+    let path = ckpt_temp("sspp-filtered");
+    let filtered = PathBuf::from(format!("{}.filtered", path.display()));
+    ckpt_cleanup(&path);
+    ckpt_cleanup(&filtered);
+
+    // Uninterrupted run: both checkpoints written, result exact.
+    let got = exact_dtm_all_with_checkpoint(&sol, Some(&path));
+    assert_eq!(got, oracle, "filtered-ckpt run != oracle");
+    let roots = ckpt_root_lines(&filtered);
+    assert!(!roots.is_empty(), "filtered checkpoint has no roots");
+    let mut seen = std::collections::HashSet::new();
+    for &(_, i, v) in &roots {
+        assert!(sol.perpetual[i] != 0, "filtered ckpt non-root {i}");
+        assert!(seen.insert(i), "filtered ckpt duplicate {i}");
+        assert_eq!(v % 2 == 1, sol.perpetual[i] == 1, "filtered ckpt parity {i}");
+        assert_eq!(v, oracle[i] as i32, "filtered ckpt value at {i}");
+    }
+
+    // Full-hit resume: neither file grows (recomputed roots would
+    // append duplicates).
+    let before = std::fs::read(&path).unwrap();
+    let f_before = std::fs::read(&filtered).unwrap();
+    let got = exact_dtm_all_with_checkpoint(&sol, Some(&path));
+    assert_eq!(got, oracle, "filtered full-hit resume != oracle");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "round-1 ckpt appended");
+    assert_eq!(
+        std::fs::read(&filtered).unwrap(),
+        f_before,
+        "filtered ckpt appended on full hit"
+    );
+
+    // Interrupted mid-filtered-round: header + first third of the
+    // filtered root lines, as after a crash between flushes.
+    let text = String::from_utf8(f_before).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let keep = 1 + (lines.len() - 1) / 3;
+    std::fs::write(&filtered, lines[..keep].join("\n") + "\n").unwrap();
+    let got = exact_dtm_all_with_checkpoint(&sol, Some(&path));
+    assert_eq!(got, oracle, "filtered partial resume != oracle");
+    assert_eq!(
+        ckpt_root_lines(&filtered).len(),
+        roots.len(),
+        "filtered ckpt not completed after resume"
+    );
+
+    // Stale binding: a filtered checkpoint whose header does not
+    // match this batch's inputs must be renamed stale, never
+    // adopted, and the result stays exact.
+    let stale_before = ckpt_stale_files(&filtered).len();
+    let mut bad: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+    bad[0] = bad[0].replace("hash=", "hash=0");
+    std::fs::write(&filtered, bad.join("\n") + "\n").unwrap();
+    let got = exact_dtm_all_with_checkpoint(&sol, Some(&path));
+    assert_eq!(got, oracle, "stale filtered ckpt changed result");
+    assert_eq!(
+        ckpt_stale_files(&filtered).len(),
+        stale_before + 1,
+        "stale filtered ckpt not renamed"
+    );
+    assert_eq!(ckpt_root_lines(&filtered).len(), roots.len());
+
+    ckpt_cleanup(&path);
+    ckpt_cleanup(&filtered);
 }

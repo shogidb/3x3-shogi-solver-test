@@ -4673,14 +4673,10 @@ pub fn exact_dtm_all(solution: &Solution) -> Vec<i16> {
         // once the mate entries stop changing, the next perpetual
         // recomputation would reproduce pdtm exactly and this round
         // is already the fixed point; skip the confirmation round.
-        let stable = match &mate {
-            Some(prev) => prev
-                .iter()
-                .zip(&exact)
-                .enumerate()
-                .all(|(i, (a, b))| solution.value[i] == 0 || a == b),
-            None => false,
-        };
+        let stable = (0..solution.len()).all(|i| {
+            solution.value[i] == 0
+                || exact[i] == mate.as_ref().map_or(solution.dtm[i], |m| m[i])
+        });
         if stable {
             return exact;
         }

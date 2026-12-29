@@ -30,7 +30,7 @@ First focus: **3x3 shogi (san-san shogi) material — 2 pawns, 2 silvers, 2 king
 (see results below) and browsable on GitHub Pages, with legal-move
 navigation and optimal moves marked:
 
-https://shogipedia.github.io/3x3-shogi-solver-test/
+https://shogidb.github.io/3x3-shogi-solver-test/
 
 The solver itself is general: any material signature can be given, e.g.
 `solve RRBB`, and `query` derives the signature from an arbitrary input

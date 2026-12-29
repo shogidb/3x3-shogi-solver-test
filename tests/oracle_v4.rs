@@ -227,6 +227,42 @@ fn repetition_window_is_last_four_occurrences() {
     );
 }
 
+#[test]
+fn repetition_mutual_continuous_check_pinned_convention() {
+    // Mutual continuous check (both players checking on every move
+    // of the cycle) is assumed not to occur (owner decision
+    // 2026-12-28), so this pins the current convention as
+    // documentation only; it does not endorse it. The surfaces
+    // currently disagree: parity classification leaves such a
+    // position a draw, JS `repetitionKind` and the history-game DTM
+    // search treat the completing move as illegal for the mover,
+    // while `adjudicate_repetition` checks sente first and reports
+    // sente's loss regardless of who completes the repetition.
+    // Harmonising these is an owner decision.
+    //
+    // Completing move by gote (repeated position is sente to move):
+    // every sente and gote move in the cycle gave check.
+    let mutual = cyclic_history(&[(true, true, true, true); 3]);
+    assert_eq!(
+        adjudicate_repetition(&mutual),
+        Repetition::ContinuousCheckLoss(SENTE)
+    );
+    // Completing move by sente (repeated position is gote to move):
+    // same ruling, by sente-first order rather than by mover.
+    let mut mutual_gote_turn = Vec::new();
+    for _ in 0..3 {
+        mutual_gote_turn.push((10u128, GOTE, true));
+        mutual_gote_turn.push((11u128, SENTE, true));
+        mutual_gote_turn.push((12u128, GOTE, true));
+        mutual_gote_turn.push((13u128, SENTE, true));
+    }
+    mutual_gote_turn.push((10u128, GOTE, false)); // sentinel
+    assert_eq!(
+        adjudicate_repetition(&mutual_gote_turn),
+        Repetition::ContinuousCheckLoss(SENTE)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Compact tablebase format parsing (raw bytes, independent of
 // Solution::load): header, delta-encoded sorted keys, outcome codes.

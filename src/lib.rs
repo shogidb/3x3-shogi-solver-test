@@ -1705,6 +1705,78 @@ impl ParityGame {
     }
 }
 
+/// Census hook for the mutual-continuous-check assumption: count
+/// nontrivial SCCs (size > 1, or a self-loop) in the subgraph of
+/// residual (graph-draw) positions linked by checking moves only.
+/// A nonzero count means an all-check cycle exists, i.e. mutual
+/// continuous check play is possible in this signature, contrary to
+/// the project assumption (2026-12-28). Monitoring only: the parity
+/// classification below is unchanged either way (such positions are
+/// left as draws). Kosaraju, iterative; O(n + e) on edges that
+/// `classify_perpetual_with` has already built.
+fn all_check_scc_count(edges: &[Vec<(u32, bool)>]) -> usize {
+    let n = edges.len();
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut radj: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut self_loop = vec![false; n];
+    for (i, lst) in edges.iter().enumerate() {
+        for &(j, gives_check) in lst {
+            if gives_check {
+                adj[i].push(j);
+                radj[j as usize].push(i as u32);
+                if j as usize == i {
+                    self_loop[i] = true;
+                }
+            }
+        }
+    }
+    let mut visited = vec![false; n];
+    let mut order: Vec<u32> = Vec::with_capacity(n);
+    for s in 0..n {
+        if visited[s] {
+            continue;
+        }
+        let mut stack: Vec<(u32, usize)> = vec![(s as u32, 0)];
+        visited[s] = true;
+        while let Some(&(v, ci)) = stack.last() {
+            if ci < adj[v as usize].len() {
+                stack.last_mut().unwrap().1 += 1;
+                let w = adj[v as usize][ci] as usize;
+                if !visited[w] {
+                    visited[w] = true;
+                    stack.push((w as u32, 0));
+                }
+            } else {
+                order.push(v);
+                stack.pop();
+            }
+        }
+    }
+    let mut assigned = vec![false; n];
+    let mut count = 0usize;
+    for &s in order.iter().rev() {
+        if assigned[s as usize] {
+            continue;
+        }
+        let mut size = 0usize;
+        let mut stack = vec![s];
+        assigned[s as usize] = true;
+        while let Some(v) = stack.pop() {
+            size += 1;
+            for &u in &radj[v as usize] {
+                if !assigned[u as usize] {
+                    assigned[u as usize] = true;
+                    stack.push(u);
+                }
+            }
+        }
+        if size > 1 || self_loop[s as usize] {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Classify graph-draw positions by the continuous-check rule.
 /// Returns one byte per stored key (see `Solution::perpetual`).
 fn classify_perpetual(keys: &KeyStore, index: &KeyIndex, value: &[i8], canonical: bool) -> Vec<i8> {
@@ -1764,6 +1836,17 @@ fn classify_perpetual_with(
             }
         }
         edges.push(lst);
+    }
+    // Mutual-continuous-check census (monitoring only; see
+    // `all_check_scc_count`). Warn rather than assert: whether a
+    // discovered all-check cycle should stop the solve is an owner
+    // decision, and the classification semantics do not change.
+    let mutual_sccs = all_check_scc_count(&edges);
+    if mutual_sccs > 0 {
+        eprintln!(
+            "[mutual-check-census] {mutual_sccs} all-check SCC(s) in residual graph \
+             ({n} residual positions): mutual continuous check is possible here"
+        );
     }
     // Solve the parity game for each winner. Edge priorities are
     // realised with edge-nodes between positions.

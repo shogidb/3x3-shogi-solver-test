@@ -23,21 +23,32 @@
 //! internal partition/parity invariants):
 //!   SH33_BENCH_SIGS=BGSP,SSPP SH33_BENCH_REPS=1 cargo bench --bench oracle_bench
 
-use shogi33_solver::{
-    material_from_str, exact_dtm, perpetual_dtm, solve, Outcome, Position, Solution,
-};
+use shogi33_solver::{exact_dtm_all, material_from_str, solve, Outcome, Position, Solution};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 /// Established rows of results/all-4piece.log:
 /// (signature, positions, edges, win, loss, draw, pwin, ploss,
-/// mate max DTM, v4 exact max DTM from docs/hardest.json).
-/// v4 max DTM is `None` where it is not recorded here.
-const ORACLE: &[(&str, usize, usize, usize, usize, usize, usize, usize, i32, Option<i32>)] = &[
-    ("GGGG", 10_584, 31_628, 4_393, 6_099, 17, 51, 24, 27, Some(35)),
-    ("SSSP", 405_222, 1_248_693, 189_233, 214_389, 965, 399, 236, 62, None),
-    ("SSPP", 529_345, 1_573_186, 249_408, 274_697, 4_091, 787, 362, 49, Some(59)),
-    ("BGSP", 1_250_695, 3_694_149, 553_657, 691_165, 978, 3_101, 1_794, 48, Some(67)),
+/// mate max DTM, v4 exact max DTM from docs/hardest.json,
+/// shortened mate positions under exact_dtm_all where recorded).
+/// The last two are `None` where they are not recorded here.
+const ORACLE: &[(
+    &str,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    i32,
+    Option<i32>,
+    Option<usize>,
+)] = &[
+    ("GGGG", 10_584, 31_628, 4_393, 6_099, 17, 51, 24, 27, Some(35), None),
+    ("SSSP", 405_222, 1_248_693, 189_233, 214_389, 965, 399, 236, 62, Some(61), None),
+    ("SSPP", 529_345, 1_573_186, 249_408, 274_697, 4_091, 787, 362, 49, Some(55), Some(140)),
+    ("BGSP", 1_250_695, 3_694_149, 553_657, 691_165, 978, 3_101, 1_794, 48, Some(67), None),
 ];
 
 fn median_min(mut times: Vec<Duration>) -> (Duration, Duration) {
@@ -74,7 +85,7 @@ fn main() {
     for sig in &sigs {
         let material = material_from_str(sig).unwrap_or_else(|e| panic!("{sig}: {e}"));
         let oracle = ORACLE.iter().find(|row| row.0 == sig.as_str());
-        let (mut t_solve, mut t_pdtm, mut t_save, mut t_load, mut t_lookup) =
+        let (mut t_solve, mut t_exact, mut t_save, mut t_load, mut t_lookup) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut positions = 0usize;
         let mut checksum: u128 = 0;
@@ -90,7 +101,7 @@ fn main() {
             let (pwin, ploss, draw) = sol.perpetual_counts();
             assert_eq!(win + loss + graph_draw, sol.len(), "{sig} outcome partition");
             assert_eq!(pwin + ploss + draw, graph_draw, "{sig} perpetual partition");
-            if let Some(&(_, pos, edges, w, l, d, pw, pl, mate_max, _)) = oracle {
+            if let Some(&(_, pos, edges, w, l, d, pw, pl, mate_max, _, _)) = oracle {
                 assert_eq!(sol.len(), pos, "{sig} positions vs log");
                 assert_eq!(sol.edges, edges, "{sig} edges vs log");
                 assert_eq!((win, loss, draw), (w, l, d), "{sig} counts vs log");
@@ -98,16 +109,33 @@ fn main() {
                 assert_eq!(sol.max_dtm(), mate_max, "{sig} mate max DTM vs log");
             }
 
+            // Production upgrade-tb path: joint fixed point, not a
+            // single perpetual_dtm + exact_dtm round.
             let t = Instant::now();
-            let pdtm = perpetual_dtm(&sol);
-            t_pdtm.push(t.elapsed());
-            assert_eq!(pdtm.len(), sol.len(), "{sig} perpetual DTM length");
+            let exact = exact_dtm_all(&sol);
+            t_exact.push(t.elapsed());
+            assert_eq!(exact.len(), sol.len(), "{sig} exact DTM length");
+            let mut shortened = 0usize;
             for i in 0..sol.len() {
-                match sol.perpetual[i] {
-                    1 => assert!(pdtm[i] >= 1 && pdtm[i] % 2 == 1, "{sig} pwin DTM parity"),
-                    -1 => assert!(pdtm[i] >= 0 && pdtm[i] % 2 == 0, "{sig} ploss DTM parity"),
-                    _ => assert_eq!(pdtm[i], -1, "{sig} non-perpetual DTM"),
+                match (sol.value[i], sol.perpetual[i]) {
+                    (1, _) => {
+                        assert!(exact[i] >= 1 && exact[i] % 2 == 1, "{sig} win DTM parity");
+                        assert!(exact[i] <= sol.dtm[i], "{sig} win exact <= mate");
+                    }
+                    (-1, _) => {
+                        assert!(exact[i] >= 0 && exact[i] % 2 == 0, "{sig} loss DTM parity");
+                        assert!(exact[i] <= sol.dtm[i], "{sig} loss exact <= mate");
+                    }
+                    (0, 1) => assert!(exact[i] >= 1 && exact[i] % 2 == 1, "{sig} pwin DTM parity"),
+                    (0, -1) => assert!(exact[i] >= 0 && exact[i] % 2 == 0, "{sig} ploss DTM parity"),
+                    _ => assert_eq!(exact[i], -1, "{sig} genuine draw DTM"),
                 }
+                if sol.value[i] != 0 && exact[i] < sol.dtm[i] {
+                    shortened += 1;
+                }
+            }
+            if let Some(&(_, _, _, _, _, _, _, _, _, _, Some(want))) = oracle {
+                assert_eq!(shortened, want, "{sig} shortened mate positions");
             }
 
             let path = std::env::temp_dir().join(format!(
@@ -115,7 +143,7 @@ fn main() {
                 std::process::id()
             ));
             let t = Instant::now();
-            sol.save_compact_v4(&path, &exact_dtm(&sol, &pdtm)).unwrap();
+            sol.save_compact_v4(&path, &exact).unwrap();
             t_save.push(t.elapsed());
             let bytes = std::fs::metadata(&path).unwrap().len();
             assert_eq!(&std::fs::read(&path).unwrap()[..8], b"SH33C004", "{sig} v4 magic");
@@ -131,7 +159,7 @@ fn main() {
                 "{sig} v4 counts = mate + perpetual, genuine draws only"
             );
             assert_eq!(loaded.perpetual_counts(), (0, 0, draw), "{sig} v4 has no perpetual codes");
-            if let Some(&(_, _, _, _, _, _, _, _, _, Some(v4_max))) = oracle {
+            if let Some(&(_, _, _, _, _, _, _, _, _, Some(v4_max), _)) = oracle {
                 assert_eq!(loaded.max_dtm(), v4_max, "{sig} v4 exact max DTM vs hardest.json");
             }
 
@@ -155,7 +183,7 @@ fn main() {
 
         for (phase, times) in [
             ("solve", t_solve),
-            ("perpetual_dtm", t_pdtm),
+            ("exact_dtm_all", t_exact),
             ("save_compact_v4", t_save),
             ("load_v4", t_load),
             ("lookup_all", t_lookup),

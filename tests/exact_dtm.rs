@@ -206,13 +206,16 @@ fn exact_dtm_all_joint_fixed_point_and_v4_round_trip_sspp() {
 // defender escapes (genuine draw / opponent perpetual region) and
 // as an upper bound (mate DTM) at attacker mate-win nodes.
 // Bounded form: can the attacker force the end within D plies?
-#[test]
-fn brute_history_value_sspp_shortcut_root() {
-    let sol = solve(material_from_str("SSPP").unwrap());
-    let index: std::collections::HashMap<u128, usize> =
-        sol.keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
-    let root = Position::from_key(sol.keys[57329]);
-    let attacker = root.turn;
+fn assert_brute_history_value(
+    sig: &str,
+    sol: &Solution,
+    index: &std::collections::HashMap<u128, usize>,
+    root_idx: usize,
+    want_dtm: i16,
+) {
+    let root = Position::from_key(sol.keys[root_idx]);
+    // Attacker is the fresh-position winner: STM iff DTM is odd.
+    let attacker = if want_dtm % 2 == 1 { root.turn } else { 1 - root.turn };
     type Entries = Vec<(u128, u8, bool, bool)>;
     fn can_win(
         sol: &Solution,
@@ -307,15 +310,66 @@ fn brute_history_value_sspp_shortcut_root() {
         memo.insert(key, result);
         result
     }
-    let all = exact_dtm_all(&sol);
-    let ri = index[&canonical_key(&root)];
-    eprintln!("root {} exact_dtm_all {}", root.to_sfen(), all[ri]);
+    eprintln!("{sig} root[{root_idx}] {} exact_dtm_all {want_dtm}", root.to_sfen());
     let entries = vec![(root.key(), 1, true, true)];
-    for (depth, want) in [(all[ri] as i32, true), (all[ri] as i32 - 2, false)] {
+    for (depth, want) in [(want_dtm as i32, true), (want_dtm as i32 - 2, false)] {
         let mut memo = std::collections::HashMap::new();
         let v = can_win(&sol, &index, attacker, &root, &entries, depth, &mut memo);
         eprintln!("can_win within {depth}: {v} (memo {})", memo.len());
         assert_eq!(v, want, "depth {depth}");
+    }
+}
+
+#[test]
+fn brute_history_value_sspp_shortcut_root() {
+    let sol = solve(material_from_str("SSPP").unwrap());
+    let index: std::collections::HashMap<u128, usize> =
+        sol.keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+    let all = exact_dtm_all(&sol);
+    assert_brute_history_value("SSPP", &sol, &index, 57329, all[57329]);
+}
+
+/// Independent brute-history roots where joint iteration actually
+/// changed values (SSSP joint_diffs 35, RRGN 215; pins from the
+/// fixed-point test below), plus a shortened mate-loss root in SSSP.
+/// Everything else in this file is self-consistency under the same
+/// production iteration; these roots check exact DTM against the
+/// brute history game (classification pruning + mate-DTM upper bound
+/// only, as documented above -- not full independence). Root
+/// selection is deterministic: first canonical index satisfying the
+/// predicate; counts asserted so selection is over the known
+/// population. Ignored tier until timed in a quiet slot (memo size
+/// is the unknown; promote SSSP roots only if <10s quiet).
+#[test]
+#[ignore]
+fn brute_history_value_joint_roots_sssp_rrgn() {
+    for (sig, want_positions, want_joint) in
+        [("SSSP", 405_222usize, 35usize), ("RRGN", 392_671, 215)]
+    {
+        let sol = solve(material_from_str(sig).unwrap());
+        assert_eq!(sol.len(), want_positions, "{sig} positions vs log");
+        let index: std::collections::HashMap<u128, usize> =
+            sol.keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+        let one_round = exact_dtm(&sol, &perpetual_dtm(&sol));
+        let all = exact_dtm_all(&sol);
+        let joint: Vec<usize> = (0..sol.len()).filter(|&i| all[i] < one_round[i]).collect();
+        assert_eq!(joint.len(), want_joint, "{sig} joint-shortened population");
+        let i = joint[0];
+        eprintln!("{sig} joint root[{i}] one_round {} all {}", one_round[i], all[i]);
+        assert_brute_history_value(sig, &sol, &index, i, all[i]);
+        if sig == "SSSP" {
+            // Shortened mate-loss root must exist (shortened=547 and
+            // exact max 61 < mate max 62, an even loss); fail loudly
+            // rather than silently skipping if the split differs.
+            let loss = (0..sol.len())
+                .find(|&i| sol.value[i] == -1 && all[i] < sol.dtm[i])
+                .expect("SSSP shortened mate-loss root exists");
+            eprintln!(
+                "SSSP mate-loss root[{loss}] mate_dtm {} all {}",
+                sol.dtm[loss], all[loss]
+            );
+            assert_brute_history_value(sig, &sol, &index, loss, all[loss]);
+        }
     }
 }
 

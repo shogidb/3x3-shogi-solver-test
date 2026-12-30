@@ -60,6 +60,65 @@ impl Solution {
                 buf.push(b | 0x80);
             }
         }
+        // Streaming save for already-sorted keys (SH33_BINARY_INDEX,
+        // the largest signatures): the general path allocates an
+        // identity order array (~0.8 GB at 203M keys) plus both
+        // encoded streams plus the whole file buffer, which OOMed
+        // RBSNLP finalisation after exact DTM was already computed
+        // (peak RSS 5.9 GB). Here keys are already in file order,
+        // so encode and write in chunks: header, key stream, then
+        // code stream in a second pass. Byte-identical output.
+        if std::env::var_os("SH33_BINARY_INDEX").is_some() {
+            assert!(
+                self.keys.windows(2).all(|w| w[0] < w[1]),
+                "SH33_BINARY_INDEX requires strictly sorted keys"
+            );
+            let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+            out.write_all(if exact_dtm.is_some() { b"SH33C004" } else { b"SH33C003" })?;
+            out.write_all(&self.material)?;
+            out.write_all(&[0])?;
+            out.write_all(&(self.keys.len() as u64).to_le_bytes())?;
+            let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
+            let mut prev = 0u128;
+            for &k in &self.keys {
+                write_varint(&mut buf, k - prev);
+                prev = k;
+                if buf.len() >= (1 << 20) {
+                    out.write_all(&buf)?;
+                    buf.clear();
+                }
+            }
+            out.write_all(&buf)?;
+            buf.clear();
+            for i in 0..self.keys.len() {
+                let code: u128 = match self.value[i] {
+                    0 => match self.perpetual[i] {
+                        1 | -1 => match exact_dtm {
+                            Some(dtm) => dtm[i] as u128 + 3,
+                            None => {
+                                if self.perpetual[i] == 1 {
+                                    1
+                                } else {
+                                    2
+                                }
+                            }
+                        },
+                        _ => 0,
+                    },
+                    _ => match exact_dtm {
+                        Some(dtm) => dtm[i] as u128 + 3,
+                        None => self.dtm[i] as u128 + 3,
+                    },
+                };
+                write_varint(&mut buf, code);
+                if buf.len() >= (1 << 20) {
+                    out.write_all(&buf)?;
+                    buf.clear();
+                }
+            }
+            out.write_all(&buf)?;
+            return out.flush();
+        }
         let timing = std::env::var_os("SH33_TIMING").is_some();
         let t_save = std::time::Instant::now();
         // MSD radix sort of indices by key: bucket by 16-bit digits

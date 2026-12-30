@@ -2581,6 +2581,61 @@ fn perpetual_dtm_filtered(
                 eprintln!("[perpetual-dtm] {} states", id + 1);
             }
         }
+
+        /// Partial eviction at memo cap (hash mode only): keep
+        /// exact-flag entries and every other bound entry, rebuild
+        /// compact arrays + table. Clearing all bounds (the old
+        /// cap behaviour) makes a single root whose state space
+        /// exceeds the cap thrash forever (RRGGNN: >192M states,
+        /// 0 roots); retaining half the bounds lets MTD-f make
+        /// progress. Values are unaffected (memo is a cache).
+        fn evict_half(&mut self) {
+            if !self.hash_mode || self.mmap_path.is_some() {
+                *self = Memo::new();
+                return;
+            }
+            let n = self.values.len();
+            let mut keep = Vec::with_capacity(n / 2);
+            for id in 0..n {
+                if self.flags[id] == 0 || id % 2 == 0 {
+                    keep.push(id);
+                }
+            }
+            let mut values = Vec::with_capacity(keep.len());
+            let mut flags = Vec::with_capacity(keep.len());
+            let mut hashes = Vec::new();
+            let mut hashes64 = Vec::new();
+            for &id in &keep {
+                values.push(self.values[id]);
+                flags.push(self.flags[id]);
+                if self.hash64_mode {
+                    hashes64.push(self.hashes64[id]);
+                } else {
+                    hashes.push(self.hashes[id]);
+                }
+            }
+            self.values = values;
+            self.flags = flags;
+            self.hashes = hashes;
+            self.hashes64 = hashes64;
+            for slot in self.table.iter_mut() {
+                *slot = 0;
+            }
+            let mask = self.table.len() - 1;
+            for id in 0..self.values.len() {
+                let h = if self.hash64_mode {
+                    self.hashes64[id] & !1
+                } else {
+                    self.hashes[id] as u64 & !1
+                };
+                let mut slot = (h as usize) & mask;
+                while self.table[slot] != 0 {
+                    slot = (slot + 1) & mask;
+                }
+                self.table[slot] = id as u32 + 1;
+            }
+            eprintln!("[perpetual-dtm] memo cap: evicted {n} -> {} states", self.values.len());
+        }
     }
 
     struct Search<'a> {
@@ -2870,7 +2925,7 @@ fn perpetual_dtm_filtered(
             // recomputation. Values are unaffected.
             if let Some(cap) = self.memo_cap {
                 if self.memo.values.len() >= cap {
-                    self.memo = Memo::new();
+                    self.memo.evict_half();
                 }
             }
             if self.memo.get(state).is_none() {

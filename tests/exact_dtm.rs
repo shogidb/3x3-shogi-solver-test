@@ -829,3 +829,19 @@ fn verify_exact_dtm_census_accepts_and_rejects() {
     bad2[j] += 2;
     assert!(verify_exact_dtm(&sol, &bad2).is_err(), "pwin corruption rejected");
 }
+
+#[test]
+fn memo_cap_eviction_preserves_exact_dtm() {
+    // Tiny memo cap forces repeated partial eviction; result must
+    // equal the uncapped exact DTM (memo is only a cache).
+    let sol = solve(material_from_str("GGGG").unwrap());
+    let want = exact_dtm_all(&sol);
+    std::env::set_var("SH33_PERP_HASH_MEMO", "1");
+    std::env::set_var("SH33_PERP_HASH64", "1");
+    std::env::set_var("SH33_PERP_MEMO_CAP", "1000");
+    let got = exact_dtm_all(&sol);
+    std::env::remove_var("SH33_PERP_HASH_MEMO");
+    std::env::remove_var("SH33_PERP_HASH64");
+    std::env::remove_var("SH33_PERP_MEMO_CAP");
+    assert_eq!(got, want);
+}

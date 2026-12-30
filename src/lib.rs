@@ -2667,6 +2667,9 @@ fn perpetual_dtm_filtered(
         // under it, halving the history-state graph.
         mirror_idx: Vec<u32>,
         mirror_search: bool,
+        // Trap metric per solution index, for move ordering
+        // (estimate = metric + 27; mean exact-metric gap 26.6).
+        metric: Option<&'a [i16]>,
     }
     impl Search<'_> {
         /// (value, dtm, perpetual) of a full position, via canonical key.
@@ -2680,6 +2683,16 @@ fn perpetual_dtm_filtered(
         /// to a changed mate position won by the attacker; if this
         /// read ever widens (e.g. perpetual DTM), that seed set
         /// becomes incomplete silently. Keep them in sync.
+        fn classify_idx(&self, pos: &Position) -> usize {
+            let key = if self.solution.canonical {
+                canonical_key(pos)
+            } else {
+                pos.key()
+            };
+            self.index
+                .get(key, |i| self.solution.keys[i as usize])
+                .expect("position in solved space") as usize
+        }
         fn classify(&self, pos: &Position) -> (i8, i16, i8) {
             let key = if self.solution.canonical {
                 canonical_key(pos)
@@ -2795,6 +2808,9 @@ fn perpetual_dtm_filtered(
                     };
                     if region_winner != self.attacker {
                         INF
+                    } else if let Some(m) = self.metric {
+                        let mi = m[self.classify_idx(&next)];
+                        if mi >= 0 { mi as i32 + 27 } else { 100 }
                     } else if next.turn != self.attacker {
                         // Defender to move: best exit payoff there.
                         let mut exit = 0;
@@ -4027,6 +4043,14 @@ fn perpetual_dtm_filtered(
                         };
                         (cyclic, comp_id, affected, atk_stats)
                     };
+                    // Metric guess seeding (approach 1): exact DTM
+                    // is metric + ~26 on average (RRGLPP).
+                    let metric_guess: Option<Vec<i16>> =
+                        if std::env::var_os("SH33_PERP_METRIC_GUESS").is_some() {
+                            Some(crate::trap_metric(solution, mate_dtm))
+                        } else {
+                            None
+                        };
                     let mut search = Search {
                         solution,
                         index: &index,
@@ -4053,6 +4077,7 @@ fn perpetual_dtm_filtered(
                             .map(|p| pos_index[&mirror(p).key()])
                             .collect(),
                         mirror_search: std::env::var_os("SH33_PERP_MIRROR").is_some(),
+                        metric: metric_guess.as_deref(),
                     };
                     // Checkpoint/resume: validated once by
                     // load_checkpoint before the attacker loop;
@@ -4222,14 +4247,6 @@ fn perpetual_dtm_filtered(
                             }
                         }
                     }
-                    // Metric guess seeding (approach 1): exact DTM
-                    // is metric + ~26 on average (RRGLPP).
-                    let metric_guess: Option<Vec<i16>> =
-                        if std::env::var_os("SH33_PERP_METRIC_GUESS").is_some() {
-                            Some(crate::trap_metric(solution, mate_dtm))
-                        } else {
-                            None
-                        };
                     let mut roots_done = 0usize;
                     for i in 0..solution.keys.len() {
                         if solution.perpetual[i] == 0 {

@@ -3361,8 +3361,12 @@ fn perpetual_dtm_filtered(
                     // dominated conversion time at 6 pieces (tens of
                     // thousands of roots, ~15 ms per sync_data on
                     // this VM vs ~1 ms of search per root). Buffer
-                    // 256 roots per write+sync; a crash redoes at
-                    // most 255 roots per attacker.
+                    // 32 roots per write+sync; a crash redoes at
+                    // most 31 roots per attacker. (Was 256, but
+                    // under VM-restart/memory pressure hard root
+                    // sections take >6 min per 256 roots, so runs
+                    // died before flush and lost all progress;
+                    // 2026-12-30 RRGLPP stuck 63 min.)
                     struct Checkpoint {
                         file: Option<std::fs::File>,
                         attacker: u8,
@@ -3383,7 +3387,7 @@ fn perpetual_dtm_filtered(
                                 checkpoint_line_checksum(self.hash, self.attacker, i, v)
                             );
                             self.pending += 1;
-                            if self.pending >= 256 {
+                            if self.pending >= 32 {
                                 self.flush();
                             }
                         }

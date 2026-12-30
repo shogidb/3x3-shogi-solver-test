@@ -3160,10 +3160,15 @@ fn perpetual_dtm_filtered(
             let states_path = format!("{scratch_prefix}-states.bin");
             let succ_path = format!("{scratch_prefix}-succ.bin");
             let pred_path = format!("{scratch_prefix}-pred.bin");
-            // --- generation ---
-            // Pre-size intern table (SH33_RETRO_SLOTS) to avoid
-            // grow transient old+new tables OOMing at ~90M states
-            // (RRGLLP attractor, peak RSS 5.9GB, rc -9).
+            let arrays_path = format!("{scratch_prefix}-arrays.bin");
+            let manifest_path = format!("{scratch_prefix}-manifest.txt");
+            // --- generation (checkpointed) ---
+            // Manifest every 5M processed states: counts, file
+            // lengths, root ids. On restart, files are truncated
+            // to the manifest lengths (torn tails dropped), the
+            // intern table is rebuilt by hashing the states file,
+            // and per-state arrays are reloaded, so an OOM/VM
+            // restart resumes generation instead of redoing it.
             let init_slots: usize = std::env::var("SH33_RETRO_SLOTS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -3174,14 +3179,140 @@ fn perpetual_dtm_filtered(
             let mut count = 0usize;
             let mut root_ids: Vec<(usize, u32)> = Vec::new();
             let mut succ_off: Vec<u32> = vec![0];
-            // Compact arrays: term i16 (INF = i16::MAX), turn bitset.
             let mut term: Vec<i16> = Vec::new();
             let mut turn_bits: Vec<u64> = Vec::new();
-            let states_file = std::fs::File::create(&states_path).expect("states scratch");
-            let mut states_writer = BufWriter::with_capacity(1 << 20, states_file);
-            let succ_file = std::fs::File::create(&succ_path).expect("succ scratch");
-            let mut succ_writer = BufWriter::with_capacity(1 << 20, succ_file);
             let mut succ_count: u32 = 0;
+            let mut processed = 0usize;
+            let mut states_len: u64 = 0;
+            let mut read_offset: u64 = 0;
+            let resume = std::fs::read_to_string(&manifest_path).ok().and_then(|text| {
+                let mut it = text.split_whitespace();
+                let processed: usize = it.next()?.parse().ok()?;
+                let count: usize = it.next()?.parse().ok()?;
+                let succ_count: u32 = it.next()?.parse().ok()?;
+                let states_len: u64 = it.next()?.parse().ok()?;
+                let read_offset: u64 = it.next()?.parse().ok()?;
+                let mut root_ids = Vec::new();
+                for tok in it {
+                    let (a, b) = tok.split_once(':')?;
+                    root_ids.push((a.parse().ok()?, b.parse().ok()?));
+                }
+                if root_ids.len() != roots.len()
+                    || root_ids.iter().zip(roots).any(|(&(i, _), &(j, _))| i != j)
+                {
+                    return None;
+                }
+                Some((processed, count, succ_count, states_len, read_offset, root_ids))
+            });
+            let (mut states_writer, mut succ_writer, mut arrays_writer);
+            if let Some((p0, c0, sc0, sl0, ro0, rids)) = resume {
+                processed = p0;
+                count = c0;
+                succ_count = sc0;
+                states_len = sl0;
+                read_offset = ro0;
+                root_ids = rids;
+                for (path, len) in [
+                    (&states_path, states_len),
+                    (&succ_path, succ_count as u64 * 4),
+                    (&arrays_path, processed as u64 * 8),
+                ] {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(path)
+                        .expect("scratch truncate open")
+                        .set_len(len)
+                        .expect("scratch truncate");
+                }
+                // Rebuild intern table from states file.
+                {
+                    let mut f = std::io::BufReader::with_capacity(
+                        1 << 20,
+                        std::fs::File::open(&states_path).expect("states rebuild"),
+                    );
+                    let mut buf4 = [0u8; 4];
+                    for id in 0..count {
+                        f.read_exact(&mut buf4).unwrap();
+                        let len = u32::from_le_bytes(buf4) as usize;
+                        let mut state = vec![0u32; len];
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                state.as_mut_ptr() as *mut u8,
+                                len * 4,
+                            )
+                        };
+                        f.read_exact(bytes).unwrap();
+                        if (id + 1) * 20 > slots.len() * 17 {
+                            let mut new_slots = vec![0u64; slots.len() * 2];
+                            let mut new_ids = vec![0u32; slots.len() * 2];
+                            let mask = new_slots.len() - 1;
+                            for (i, &h) in slots.iter().enumerate() {
+                                if h == 0 { continue; }
+                                let mut slot = (h as usize) & mask;
+                                while new_slots[slot] != 0 { slot = (slot + 1) & mask; }
+                                new_slots[slot] = h;
+                                new_ids[slot] = slot_ids[i];
+                            }
+                            slots = new_slots;
+                            slot_ids = new_ids;
+                        }
+                        let h = Memo::hash(&state) | 1;
+                        let mask = slots.len() - 1;
+                        let mut slot = (h as usize) & mask;
+                        while slots[slot] != 0 && slots[slot] != h {
+                            slot = (slot + 1) & mask;
+                        }
+                        slots[slot] = h;
+                        slot_ids[slot] = id as u32;
+                    }
+                }
+                // Reload per-state arrays.
+                {
+                    let data = std::fs::read(&arrays_path).expect("arrays reload");
+                    assert_eq!(data.len(), processed * 8);
+                    for rec in data.chunks_exact(8) {
+                        let t = i16::from_le_bytes(rec[0..2].try_into().unwrap());
+                        let turn = rec[2] != 0;
+                        let off = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+                        let idx = term.len();
+                        if idx % 64 == 0 { turn_bits.push(0); }
+                        if turn {
+                            let last = turn_bits.len() - 1;
+                            turn_bits[last] |= 1u64 << (idx % 64);
+                        }
+                        term.push(t);
+                        succ_off.push(off);
+                    }
+                }
+                eprintln!(
+                    "[retro-compact] resumed generation processed {processed} discovered {count} edges {succ_count}"
+                );
+                states_writer = BufWriter::with_capacity(
+                    1 << 20,
+                    std::fs::OpenOptions::new().append(true).open(&states_path).unwrap(),
+                );
+                succ_writer = BufWriter::with_capacity(
+                    1 << 20,
+                    std::fs::OpenOptions::new().append(true).open(&succ_path).unwrap(),
+                );
+                arrays_writer = BufWriter::with_capacity(
+                    1 << 20,
+                    std::fs::OpenOptions::new().append(true).open(&arrays_path).unwrap(),
+                );
+            } else {
+                states_writer = BufWriter::with_capacity(
+                    1 << 20,
+                    std::fs::File::create(&states_path).expect("states scratch"),
+                );
+                succ_writer = BufWriter::with_capacity(
+                    1 << 20,
+                    std::fs::File::create(&succ_path).expect("succ scratch"),
+                );
+                arrays_writer = BufWriter::with_capacity(
+                    1 << 20,
+                    std::fs::File::create(&arrays_path).expect("arrays scratch"),
+                );
+            }
             macro_rules! intern {
                 ($state:expr) => {{
                     let state: &[u32] = $state;
@@ -3211,6 +3342,7 @@ fn perpetual_dtm_filtered(
                             states_writer.write_all(&(state.len() as u32).to_le_bytes()).unwrap();
                             let bytes = unsafe { std::slice::from_raw_parts(state.as_ptr() as *const u8, state.len() * 4) };
                             states_writer.write_all(bytes).unwrap();
+                            states_len += 4 + state.len() as u64 * 4;
                             break id;
                         }
                         if slots[slot] == h { break slot_ids[slot]; }
@@ -3218,13 +3350,31 @@ fn perpetual_dtm_filtered(
                     }
                 }};
             }
-            for (i, state) in roots {
-                let id = intern!(state);
-                root_ids.push((*i, id));
+            macro_rules! write_manifest {
+                () => {{
+                    states_writer.flush().unwrap();
+                    succ_writer.flush().unwrap();
+                    arrays_writer.flush().unwrap();
+                    let mut text = format!(
+                        "{processed} {count} {succ_count} {states_len} {read_offset}"
+                    );
+                    for (i, id) in &root_ids {
+                        text.push_str(&format!(" {i}:{id}"));
+                    }
+                    let tmp = format!("{manifest_path}.tmp");
+                    std::fs::write(&tmp, text).unwrap();
+                    std::fs::rename(&tmp, &manifest_path).unwrap();
+                }};
             }
-            states_writer.flush().unwrap();
+            if root_ids.is_empty() {
+                for (i, state) in roots {
+                    let id = intern!(state);
+                    root_ids.push((*i, id));
+                }
+                write_manifest!();
+            }
             let mut read_file = std::fs::File::open(&states_path).expect("states read");
-            let mut processed = 0usize;
+            read_file.seek(SeekFrom::Start(read_offset)).unwrap();
             let mut buf4 = [0u8; 4];
             while processed < count {
                 if read_file.read_exact(&mut buf4).is_err() {
@@ -3232,6 +3382,7 @@ fn perpetual_dtm_filtered(
                     continue;
                 }
                 let len = u32::from_le_bytes(buf4) as usize;
+                read_offset += 4 + len as u64 * 4;
                 let mut state = vec![0u32; len];
                 let bytes = unsafe { std::slice::from_raw_parts_mut(state.as_mut_ptr() as *mut u8, len * 4) };
                 read_file.read_exact(bytes).unwrap();
@@ -3242,8 +3393,8 @@ fn perpetual_dtm_filtered(
                     turn_bits[last] |= 1u64 << (processed % 64);
                 }
                 let trans = self.transitions(&state);
-                if trans.is_empty() {
-                    term.push(if pos.turn == self.attacker { i16::MAX } else { 0 });
+                let t = if trans.is_empty() {
+                    if pos.turn == self.attacker { i16::MAX } else { 0 }
                 } else {
                     let mut t = if pos.turn == self.attacker { INF } else { -INF };
                     for (tv, ns) in trans {
@@ -3255,20 +3406,27 @@ fn perpetual_dtm_filtered(
                             succ_count += 1;
                         }
                     }
-                    term.push(t.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
-                }
+                    t.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+                };
+                term.push(t);
                 succ_off.push(succ_count);
+                {
+                    let mut rec = [0u8; 8];
+                    rec[0..2].copy_from_slice(&t.to_le_bytes());
+                    rec[2] = (pos.turn == self.attacker) as u8;
+                    rec[4..8].copy_from_slice(&succ_count.to_le_bytes());
+                    arrays_writer.write_all(&rec).unwrap();
+                }
                 processed += 1;
                 if processed % 5_000_000 == 0 {
-                    states_writer.flush().unwrap();
-                    succ_writer.flush().unwrap();
+                    write_manifest!();
                     eprintln!("[retro-compact] processed {processed} discovered {count} edges {succ_count}");
                 }
             }
-            states_writer.flush().unwrap();
-            succ_writer.flush().unwrap();
+            write_manifest!();
             drop(states_writer);
             drop(succ_writer);
+            drop(arrays_writer);
             drop(slots);
             drop(slot_ids);
             let n = count;
@@ -3435,6 +3593,8 @@ fn perpetual_dtm_filtered(
             let _ = std::fs::remove_file(&states_path);
             let _ = std::fs::remove_file(&succ_path);
             let _ = std::fs::remove_file(&pred_path);
+            let _ = std::fs::remove_file(&arrays_path);
+            let _ = std::fs::remove_file(&manifest_path);
             root_ids.iter().map(|&(i, id)| (i, dist[id as usize] as i32)).collect()
         }
 

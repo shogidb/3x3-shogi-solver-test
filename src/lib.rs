@@ -3010,6 +3010,357 @@ fn perpetual_dtm_filtered(
             out
         }
 
+
+        /// Generation-only sizing of the shared history-state graph:
+        /// hash64 intern (open addressing, hash+id slots), states
+        /// appended to a scratch file and read back sequentially in
+        /// id order. No edges stored. Prints total states/edges and
+        /// exits. Sizes approach-2 (shared graph attractor) before
+        /// building it; hash64 collisions only affect the count
+        /// negligibly.
+        fn gen_compact_count(&self, roots: &[(usize, Vec<u32>)], scratch: &str) -> (usize, usize) {
+            use std::io::{BufWriter, Read, Write};
+            let mut slots: Vec<u64> = vec![0; 1 << 20];
+            let mut count = 0usize;
+            let mut edges = 0usize;
+            let file = std::fs::File::create(scratch).expect("scratch");
+            let mut writer = BufWriter::new(file);
+            let mut intern = |state: &[u32], slots: &mut Vec<u64>, count: &mut usize, writer: &mut BufWriter<std::fs::File>| -> bool {
+                if (*count + 1) * 10 > slots.len() * 7 {
+                    let mut new_slots = vec![0u64; slots.len() * 2];
+                    let mask = new_slots.len() - 1;
+                    for &h in slots.iter() {
+                        if h == 0 { continue; }
+                        let mut slot = (h as usize) & mask;
+                        while new_slots[slot] != 0 { slot = (slot + 1) & mask; }
+                        new_slots[slot] = h;
+                    }
+                    *slots = new_slots;
+                }
+                let h = Memo::hash(state) | 1;
+                let mask = slots.len() - 1;
+                let mut slot = (h as usize) & mask;
+                loop {
+                    if slots[slot] == 0 {
+                        slots[slot] = h;
+                        *count += 1;
+                        writer.write_all(&(state.len() as u32).to_le_bytes()).unwrap();
+                        let bytes = unsafe { std::slice::from_raw_parts(state.as_ptr() as *const u8, state.len() * 4) };
+                        writer.write_all(bytes).unwrap();
+                        return true;
+                    }
+                    if slots[slot] == h { return false; }
+                    slot = (slot + 1) & mask;
+                }
+            };
+            for (_, state) in roots {
+                intern(state, &mut slots, &mut count, &mut writer);
+            }
+            writer.flush().unwrap();
+            drop(writer);
+            // Sequential scan in id order; newly discovered states
+            // are appended, so reopen reader/writer each pass over
+            // the tail. Simpler: keep file handle via OpenOptions
+            // read+append and track read offset manually.
+            let mut read_file = std::fs::File::open(scratch).expect("scratch read");
+            let mut append = std::fs::OpenOptions::new().append(true).open(scratch).expect("scratch append");
+            let mut writer = BufWriter::new(append);
+            let mut processed = 0usize;
+            let mut buf4 = [0u8; 4];
+            while processed < count {
+                // Read one state.
+                if read_file.read_exact(&mut buf4).is_err() {
+                    writer.flush().unwrap();
+                    continue;
+                }
+                let len = u32::from_le_bytes(buf4) as usize;
+                let mut state = vec![0u32; len];
+                let bytes = unsafe { std::slice::from_raw_parts_mut(state.as_mut_ptr() as *mut u8, len * 4) };
+                read_file.read_exact(bytes).unwrap();
+                processed += 1;
+                for (_, ns) in self.transitions(&state) {
+                    if let Some(ns) = ns {
+                        edges += 1;
+                        intern(&ns, &mut slots, &mut count, &mut writer);
+                    }
+                }
+                if processed % 5_000_000 == 0 {
+                    writer.flush().unwrap();
+                    eprintln!("[gen-compact] processed {processed} discovered {count} edges {edges}");
+                }
+            }
+            writer.flush().unwrap();
+            eprintln!("[gen-compact] attacker {} TOTAL states {count} edges {edges}", self.attacker);
+            (count, edges)
+        }
+
+        /// Shared explicit history-state graph attractor, compact:
+        /// hash64 intern, states/successor/predecessor edges on SSD,
+        /// compact RAM arrays. Same semantics as `retrograde`.
+        fn retrograde_compact(&self, roots: &[(usize, Vec<u32>)], scratch_prefix: &str) -> Vec<(usize, i32)> {
+            use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+            use std::os::unix::fs::FileExt;
+            let states_path = format!("{scratch_prefix}-states.bin");
+            let succ_path = format!("{scratch_prefix}-succ.bin");
+            let pred_path = format!("{scratch_prefix}-pred.bin");
+            // --- generation ---
+            let mut slots: Vec<u64> = vec![0; 1 << 20];
+            let mut slot_ids: Vec<u32> = vec![0; 1 << 20];
+            let mut count = 0usize;
+            let mut root_ids: Vec<(usize, u32)> = Vec::new();
+            let mut succ_off: Vec<u32> = vec![0];
+            let mut term: Vec<i32> = Vec::new();
+            let mut turn_of: Vec<bool> = Vec::new(); // compact path
+            let states_file = std::fs::File::create(&states_path).expect("states scratch");
+            let mut states_writer = BufWriter::with_capacity(1 << 20, states_file);
+            let succ_file = std::fs::File::create(&succ_path).expect("succ scratch");
+            let mut succ_writer = BufWriter::with_capacity(1 << 20, succ_file);
+            let mut succ_count: u32 = 0;
+            macro_rules! intern {
+                ($state:expr) => {{
+                    let state: &[u32] = $state;
+                    if (count + 1) * 10 > slots.len() * 7 {
+                        let mut new_slots = vec![0u64; slots.len() * 2];
+                        let mut new_ids = vec![0u32; slots.len() * 2];
+                        let mask = new_slots.len() - 1;
+                        for (i, &h) in slots.iter().enumerate() {
+                            if h == 0 { continue; }
+                            let mut slot = (h as usize) & mask;
+                            while new_slots[slot] != 0 { slot = (slot + 1) & mask; }
+                            new_slots[slot] = h;
+                            new_ids[slot] = slot_ids[i];
+                        }
+                        slots = new_slots;
+                        slot_ids = new_ids;
+                    }
+                    let h = Memo::hash(state) | 1;
+                    let mask = slots.len() - 1;
+                    let mut slot = (h as usize) & mask;
+                    loop {
+                        if slots[slot] == 0 {
+                            let id = count as u32;
+                            slots[slot] = h;
+                            slot_ids[slot] = id;
+                            count += 1;
+                            states_writer.write_all(&(state.len() as u32).to_le_bytes()).unwrap();
+                            let bytes = unsafe { std::slice::from_raw_parts(state.as_ptr() as *const u8, state.len() * 4) };
+                            states_writer.write_all(bytes).unwrap();
+                            break id;
+                        }
+                        if slots[slot] == h { break slot_ids[slot]; }
+                        slot = (slot + 1) & mask;
+                    }
+                }};
+            }
+            for (i, state) in roots {
+                let id = intern!(state);
+                root_ids.push((*i, id));
+            }
+            states_writer.flush().unwrap();
+            let mut read_file = std::fs::File::open(&states_path).expect("states read");
+            let mut processed = 0usize;
+            let mut buf4 = [0u8; 4];
+            while processed < count {
+                if read_file.read_exact(&mut buf4).is_err() {
+                    states_writer.flush().unwrap();
+                    continue;
+                }
+                let len = u32::from_le_bytes(buf4) as usize;
+                let mut state = vec![0u32; len];
+                let bytes = unsafe { std::slice::from_raw_parts_mut(state.as_mut_ptr() as *mut u8, len * 4) };
+                read_file.read_exact(bytes).unwrap();
+                let pos = self.positions[state[0] as usize];
+                turn_of.push(pos.turn == self.attacker);
+                let trans = self.transitions(&state);
+                if trans.is_empty() {
+                    term.push(if pos.turn == self.attacker { INF } else { 0 });
+                } else {
+                    let mut t = if pos.turn == self.attacker { INF } else { -INF };
+                    for (tv, ns) in trans {
+                        if let Some(v) = tv {
+                            t = if pos.turn == self.attacker { t.min(v) } else { t.max(v) };
+                        } else if let Some(ns) = ns {
+                            let sid = intern!(&ns);
+                            succ_writer.write_all(&sid.to_le_bytes()).unwrap();
+                            succ_count += 1;
+                        }
+                    }
+                    term.push(t);
+                }
+                succ_off.push(succ_count);
+                processed += 1;
+                if processed % 5_000_000 == 0 {
+                    states_writer.flush().unwrap();
+                    succ_writer.flush().unwrap();
+                    eprintln!("[retro-compact] processed {processed} discovered {count} edges {succ_count}");
+                }
+            }
+            states_writer.flush().unwrap();
+            succ_writer.flush().unwrap();
+            drop(states_writer);
+            drop(succ_writer);
+            drop(slots);
+            drop(slot_ids);
+            let n = count;
+            let edges = succ_count as usize;
+            eprintln!("[retro-compact] attacker {} states {n} edges {edges}", self.attacker);
+            // --- reverse edges via external sort of (target, source) pairs ---
+            let mut pred_off = vec![0u32; n + 1];
+            {
+                let mut f = std::fs::File::open(&succ_path).unwrap();
+                let mut buf = vec![0u8; 1 << 22];
+                let mut remaining = edges * 4;
+                while remaining > 0 {
+                    let want = remaining.min(buf.len());
+                    f.read_exact(&mut buf[..want]).unwrap();
+                    for c in buf[..want].chunks_exact(4) {
+                        pred_off[u32::from_le_bytes(c.try_into().unwrap()) as usize + 1] += 1;
+                    }
+                    remaining -= want;
+                }
+            }
+            for i in 0..n { pred_off[i + 1] += pred_off[i]; }
+            {
+                // Chunked sort of pairs, merge to pred file.
+                let chunk_pairs = 1usize << 25;
+                let mut chunk_files: Vec<String> = Vec::new();
+                let mut pairs: Vec<u64> = Vec::with_capacity(chunk_pairs);
+                let mut f = std::fs::File::open(&succ_path).unwrap();
+                let mut src = 0usize;
+                let mut in_src = 0u32;
+                let mut buf = vec![0u8; 1 << 22];
+                let mut remaining = edges * 4;
+                let mut flush_pairs = |pairs: &mut Vec<u64>, chunk_files: &mut Vec<String>| {
+                    if pairs.is_empty() { return; }
+                    pairs.sort_unstable();
+                    let path = format!("{scratch_prefix}-pairs{}.bin", chunk_files.len());
+                    let mut w = BufWriter::new(std::fs::File::create(&path).unwrap());
+                    let bytes = unsafe { std::slice::from_raw_parts(pairs.as_ptr() as *const u8, pairs.len() * 8) };
+                    w.write_all(bytes).unwrap();
+                    w.flush().unwrap();
+                    chunk_files.push(path);
+                    pairs.clear();
+                };
+                while remaining > 0 {
+                    let want = remaining.min(buf.len());
+                    f.read_exact(&mut buf[..want]).unwrap();
+                    for c in buf[..want].chunks_exact(4) {
+                        while in_src >= succ_off[src + 1] - succ_off[src] {
+                            src += 1;
+                            in_src = 0;
+                        }
+                        let t = u32::from_le_bytes(c.try_into().unwrap());
+                        pairs.push(((t as u64) << 32) | src as u64);
+                        in_src += 1;
+                        if pairs.len() >= chunk_pairs {
+                            flush_pairs(&mut pairs, &mut chunk_files);
+                        }
+                    }
+                    remaining -= want;
+                }
+                flush_pairs(&mut pairs, &mut chunk_files);
+                drop(pairs);
+                // K-way merge (few chunks) writing source ids in target order.
+                let mut readers: Vec<std::io::BufReader<std::fs::File>> = chunk_files.iter()
+                    .map(|p| std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(p).unwrap()))
+                    .collect();
+                let mut heads: Vec<Option<u64>> = readers.iter_mut().map(|r| {
+                    let mut b = [0u8; 8];
+                    r.read_exact(&mut b).ok().map(|_| u64::from_le_bytes(b))
+                }).collect();
+                let mut out = BufWriter::with_capacity(1 << 20, std::fs::File::create(&pred_path).unwrap());
+                let mut out_buf: Vec<u32> = Vec::with_capacity(1 << 20);
+                loop {
+                    let mut best: Option<usize> = None;
+                    for (i, h) in heads.iter().enumerate() {
+                        if let Some(v) = h {
+                            if best.map_or(true, |b| *v < heads[b].unwrap()) { best = Some(i); }
+                        }
+                    }
+                    let Some(b) = best else { break };
+                    let v = heads[b].unwrap();
+                    out_buf.push(v as u32);
+                    if out_buf.len() >= (1 << 20) {
+                        let bytes = unsafe { std::slice::from_raw_parts(out_buf.as_ptr() as *const u8, out_buf.len() * 4) };
+                        out.write_all(bytes).unwrap();
+                        out_buf.clear();
+                    }
+                    let mut bb = [0u8; 8];
+                    heads[b] = readers[b].read_exact(&mut bb).ok().map(|_| u64::from_le_bytes(bb));
+                }
+                if !out_buf.is_empty() {
+                    let bytes = unsafe { std::slice::from_raw_parts(out_buf.as_ptr() as *const u8, out_buf.len() * 4) };
+                    out.write_all(bytes).unwrap();
+                }
+                out.flush().unwrap();
+                for p in &chunk_files { let _ = std::fs::remove_file(p); }
+            }
+            let mut outdeg: Vec<u32> = (0..n).map(|i| succ_off[i + 1] - succ_off[i]).collect();
+            drop(succ_off);
+            // --- attractor bucket queue ---
+            let pred_file = std::fs::File::open(&pred_path).unwrap();
+            let mut dist = vec![-1i32; n];
+            let mut worst = vec![-INF; n];
+            let mut layers: Vec<Vec<u32>> = Vec::new();
+            macro_rules! push_layer {
+                ($d:expr, $id:expr) => {{
+                    let d: i32 = $d;
+                    if d >= 0 && d < INF {
+                        let d = d as usize;
+                        if layers.len() <= d { layers.resize(d + 1, Vec::new()); }
+                        layers[d].push($id);
+                    }
+                }};
+            }
+            for id in 0..n {
+                if turn_of[id] {
+                    if term[id] < INF { push_layer!(term[id], id as u32); }
+                } else {
+                    worst[id] = term[id];
+                    if outdeg[id] == 0 && term[id] < INF {
+                        push_layer!(term[id], id as u32);
+                    }
+                }
+            }
+            drop(term);
+            let mut d = 0usize;
+            let mut pred_buf: Vec<u32> = Vec::new();
+            while d < layers.len() {
+                let layer = std::mem::take(&mut layers[d]);
+                for id in layer {
+                    let id = id as usize;
+                    if dist[id] >= 0 { continue; }
+                    dist[id] = d as i32;
+                    let (a, b) = (pred_off[id] as usize, pred_off[id + 1] as usize);
+                    if a == b { continue; }
+                    pred_buf.resize(b - a, 0);
+                    let bytes = unsafe { std::slice::from_raw_parts_mut(pred_buf.as_mut_ptr() as *mut u8, (b - a) * 4) };
+                    pred_file.read_exact_at(bytes, (a * 4) as u64).unwrap();
+                    for &p in &pred_buf {
+                        let p = p as usize;
+                        if dist[p] >= 0 { continue; }
+                        if turn_of[p] {
+                            push_layer!(d as i32 + 1, p as u32);
+                        } else {
+                            worst[p] = worst[p].max(d as i32 + 1);
+                            outdeg[p] -= 1;
+                            if outdeg[p] == 0 && worst[p] < INF {
+                                push_layer!(worst[p], p as u32);
+                            }
+                        }
+                    }
+                }
+                if d % 10 == 0 {
+                    eprintln!("[retro-compact] attractor layer {d}");
+                }
+                d += 1;
+            }
+            let _ = std::fs::remove_file(&states_path);
+            let _ = std::fs::remove_file(&succ_path);
+            let _ = std::fs::remove_file(&pred_path);
+            root_ids.iter().map(|&(i, id)| (i, dist[id as usize])).collect()
+        }
+
         /// Exact DTM by retrograde attractor over the abstract
         /// history-state graph reachable from `roots` (root index
         /// in solution.keys, root abstract state). Returns DTM per
@@ -3076,7 +3427,7 @@ fn perpetual_dtm_filtered(
             let mut succ: Vec<u32> = Vec::new();
             let mut succ_off: Vec<u32> = vec![0];
             let mut term: Vec<i32> = Vec::new();
-            let mut turn_of: Vec<bool> = Vec::new(); // true = attacker to move
+            let mut turn_of: Vec<bool> = Vec::new(); // compact path // true = attacker to move
             let mut head = 0usize;
             while head < offsets.len() {
                 let id = head;
@@ -3107,6 +3458,10 @@ fn perpetual_dtm_filtered(
             }
             let n = offsets.len();
             eprintln!("[retrograde] attacker {} abstract states {} arena {} edges {}", self.attacker, n, arena.len(), succ.len());
+            if std::env::var_os("SH33_PERP_GEN_ONLY").is_some() {
+                eprintln!("[retrograde] gen-only: states {n} arena_u32 {} avg_len {:.2} edges {}", arena.len(), arena.len() as f64 / n.max(1) as f64, succ.len());
+                std::process::exit(0);
+            }
             drop(table);
             drop(arena);
             drop(offsets);
@@ -3506,11 +3861,20 @@ fn perpetual_dtm_filtered(
                             .and_then(|v| v.parse().ok())
                             .filter(|&c| c > 0)
                             .unwrap_or(roots.len().max(1));
+                        if std::env::var_os("SH33_PERP_GEN_COMPACT").is_some() {
+                            let scratch = format!("/home/hatch/workspace/projects/shogi-test-tb/gen-compact-{attacker}.bin");
+                            search.gen_compact_count(&roots, &scratch);
+                            std::process::exit(0);
+                        }
                         let mut results: Vec<(usize, i32)> =
                             ckpt_done.iter().map(|(&i, &v)| (i, v)).collect();
                         for part in roots.chunks(chunk) {
                             eprintln!("[retrograde] roots {}/{}", results.len(), roots.len() + ckpt_done.len());
-                            let part_results = search.retrograde(part);
+                            let part_results = if std::env::var_os("SH33_PERP_RETRO_COMPACT").is_some() {
+                                search.retrograde_compact(part, &format!("/home/hatch/workspace/projects/shogi-test-tb/retro-compact-{attacker}"))
+                            } else {
+                                search.retrograde(part)
+                            };
                             for &(i, v) in &part_results {
                                 ckpt.record(i, v);
                             }

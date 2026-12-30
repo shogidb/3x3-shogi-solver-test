@@ -4041,8 +4041,17 @@ fn perpetual_dtm_filtered(
                             results.push((i, v));
                             continue;
                         }
-                        if hard_known.contains(&i) {
-                            atk_stats.hard_roots += 1;
+                        // Hard-only phase (SH33_PERP_HARD_ONLY):
+                        // escalating-budget search over deferred
+                        // roots only, before the attractor phase
+                        // (whose graph can exceed RAM: RRGLLP
+                        // 159 hard roots -> >225M states, OOM).
+                        let hard_only =
+                            std::env::var_os("SH33_PERP_HARD_ONLY").is_some();
+                        if hard_known.contains(&i) != hard_only {
+                            if hard_known.contains(&i) {
+                                atk_stats.hard_roots += 1;
+                            }
                             continue;
                         }
                         if std::env::var_os("SH33_PERP_PER_ROOT").is_some()
@@ -4095,6 +4104,9 @@ fn perpetual_dtm_filtered(
                             search.aborted = false;
                             atk_stats.hard_roots += 1;
                             if let Some(p) = &hard_path {
+                                if hard_known.contains(&i) {
+                                    // Already listed (hard-only phase).
+                                } else {
                                 use std::io::Write as _;
                                 let mut f = std::fs::OpenOptions::new()
                                     .create(true)
@@ -4103,6 +4115,7 @@ fn perpetual_dtm_filtered(
                                     .expect("open hard file");
                                 writeln!(f, "{attacker} {i}").expect("write hard file");
                                 f.sync_data().expect("sync hard file");
+                                }
                             }
                             eprintln!(
                                 "[perpetual-dtm] attacker {attacker} root {i} deferred hard ({} done)",
@@ -4141,6 +4154,18 @@ fn perpetual_dtm_filtered(
         for (i, v) in results {
             sparse.push((i, v as i16));
         }
+    }
+    if changed_mate.is_none()
+        && std::env::var_os("SH33_PERP_HARD_ONLY").is_some()
+    {
+        // Round-1 hard roots attempted and checkpointed; exit
+        // before filtered rounds, which must run unfiltered
+        // (hard-only skipping would drop affected roots).
+        eprintln!(
+            "perpetual-dtm: hard-only round done, {} hard roots remain",
+            stats.hard_roots
+        );
+        std::process::exit(3);
     }
     if stats.hard_roots > 0 {
         // Easy roots are checkpointed; hard roots are listed in

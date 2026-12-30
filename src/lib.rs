@@ -3190,16 +3190,6 @@ fn perpetual_dtm_filtered(
                 .and_then(|v| v.parse().ok())
                 .filter(|&v: &usize| v.is_power_of_two())
                 .unwrap_or(1 << 20);
-            // Intern table on SSD via mmap: RAM tables OOMed when
-            // doubling past 268M slots (see MmapVec). Pre-size via
-            // SH33_RETRO_SLOTS to avoid rehash growth.
-            let slots_path = format!("{scratch_prefix}-slots.bin");
-            let ids_path = format!("{scratch_prefix}-slotids.bin");
-            // Marker: intern table on disk is complete up to at
-            // least the manifest count (set once generation starts,
-            // cleared before a rebuild). Rebuilding by rehashing
-            // 227M states took longer than the VM restart interval,
-            // so resume must reuse the table instead.
             let slots_ready_path = format!("{scratch_prefix}-slots-ready");
             let mut count = 0usize;
             let mut root_ids: Vec<(usize, u32)> = Vec::new();
@@ -3229,22 +3219,14 @@ fn perpetual_dtm_filtered(
                 }
                 Some((processed, count, succ_count, states_len, read_offset, root_ids))
             });
-            let reuse_slots = resume.is_some()
-                && std::path::Path::new(&slots_ready_path).exists()
-                && std::fs::metadata(&slots_path).map_or(false, |m| m.len() == init_slots as u64 * 8)
-                && std::fs::metadata(&ids_path).map_or(false, |m| m.len() == init_slots as u64 * 4);
-            let (mut slots, mut slot_ids): (MmapVec<u64>, MmapVec<u32>) = if reuse_slots {
-                (
-                    MmapVec::open_existing(std::path::Path::new(&slots_path), init_slots),
-                    MmapVec::open_existing(std::path::Path::new(&ids_path), init_slots),
-                )
-            } else {
-                let _ = std::fs::remove_file(&slots_ready_path);
-                (
-                    MmapVec::new(std::path::Path::new(&slots_path), init_slots),
-                    MmapVec::new(std::path::Path::new(&ids_path), init_slots),
-                )
-            };
+            // In-RAM intern table: mmap version thrashed page
+            // cache (CPU ~8%, never reached processed 5M on
+            // resume), while RAM reached processed 160M in
+            // ~12 min; its OOM was grow-doubling at 85% load,
+            // now 97% so 268M slots hold ~260M states with no
+            // grow. Rebuilt from the states file on resume.
+            let mut slots: Vec<u64> = vec![0; init_slots];
+            let mut slot_ids: Vec<u32> = vec![0; init_slots];
             let (mut states_writer, mut succ_writer, mut arrays_writer);
             if let Some((p0, c0, sc0, sl0, ro0, rids)) = resume {
                 processed = p0;
@@ -3265,19 +3247,6 @@ fn perpetual_dtm_filtered(
                         .set_len(len)
                         .expect("scratch truncate");
                 }
-                if reuse_slots {
-                    // Table may contain states discovered after the
-                    // manifest (ids >= count, truncated from the
-                    // states file); clear those entries.
-                    let mut cleared = 0usize;
-                    for i in 0..slots.len() {
-                        if slots[i] != 0 && slot_ids[i] as usize >= count {
-                            slots[i] = 0;
-                            cleared += 1;
-                        }
-                    }
-                    eprintln!("[retro-compact] reused intern table, cleared {cleared} post-manifest entries");
-                } else {
                 // Rebuild intern table from states file.
                 {
                     let mut f = std::io::BufReader::with_capacity(
@@ -3297,14 +3266,8 @@ fn perpetual_dtm_filtered(
                         };
                         f.read_exact(bytes).unwrap();
                         if (id + 1) * 100 > slots.len() * 97 {
-                            let mut new_slots = MmapVec::new(
-                                std::path::Path::new(&format!("{slots_path}.grow")),
-                                slots.len() * 2,
-                            );
-                            let mut new_ids = MmapVec::new(
-                                std::path::Path::new(&format!("{ids_path}.grow")),
-                                slots.len() * 2,
-                            );
+                            let mut new_slots = vec![0u64; slots.len() * 2];
+                            let mut new_ids = vec![0u32; slots.len() * 2];
                             let mask = new_slots.len() - 1;
                             for (i, &h) in slots.iter().enumerate() {
                                 if h == 0 { continue; }
@@ -3325,7 +3288,6 @@ fn perpetual_dtm_filtered(
                         slots[slot] = h;
                         slot_ids[slot] = id as u32;
                     }
-                }
                 }
                 // Reload per-state arrays.
                 {
@@ -3378,14 +3340,8 @@ fn perpetual_dtm_filtered(
                 ($state:expr) => {{
                     let state: &[u32] = $state;
                     if (count + 1) * 100 > slots.len() * 97 {
-                        let mut new_slots = MmapVec::new(
-                            std::path::Path::new(&format!("{slots_path}.grow")),
-                            slots.len() * 2,
-                        );
-                        let mut new_ids = MmapVec::new(
-                            std::path::Path::new(&format!("{ids_path}.grow")),
-                            slots.len() * 2,
-                        );
+                        let mut new_slots = vec![0u64; slots.len() * 2];
+                        let mut new_ids = vec![0u32; slots.len() * 2];
                         let mask = new_slots.len() - 1;
                         for (i, &h) in slots.iter().enumerate() {
                             if h == 0 { continue; }
@@ -4432,7 +4388,7 @@ pub(crate) use enumerate::{enumerate_canonical_store, enumerate_positions_canoni
 pub(crate) use enumerate::enumerate_positions;
 
 mod keystore;
-pub(crate) use keystore::{KeyIndex, KeyStore, MmapVec};
+pub(crate) use keystore::{KeyIndex, KeyStore};
 
 mod lean;
 pub(crate) use lean::{solve_lean, solve_lean_core};

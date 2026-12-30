@@ -3296,7 +3296,7 @@ fn perpetual_dtm_filtered(
                             )
                         };
                         f.read_exact(bytes).unwrap();
-                        if (id + 1) * 20 > slots.len() * 17 {
+                        if (id + 1) * 100 > slots.len() * 97 {
                             let mut new_slots = MmapVec::new(
                                 std::path::Path::new(&format!("{slots_path}.grow")),
                                 slots.len() * 2,
@@ -3377,7 +3377,7 @@ fn perpetual_dtm_filtered(
             macro_rules! intern {
                 ($state:expr) => {{
                     let state: &[u32] = $state;
-                    if (count + 1) * 20 > slots.len() * 17 {
+                    if (count + 1) * 100 > slots.len() * 97 {
                         let mut new_slots = MmapVec::new(
                             std::path::Path::new(&format!("{slots_path}.grow")),
                             slots.len() * 2,

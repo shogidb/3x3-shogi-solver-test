@@ -6,6 +6,14 @@
 /// home slot uses Fibonacci hashing instead of a mask.
 pub(crate) struct KeyIndex {
     slots: Vec<u32>,
+    /// SH33_BINARY_INDEX: keys are sorted, so lookup is a binary
+    /// search over the key array itself and no slot table is
+    /// allocated. For the largest signatures the slot table alone
+    /// is ~1 GB (RBSNLP: 202.9M keys -> 253M u32 slots) and pushed
+    /// exact-DTM finalisation over the memory limit (peak RSS
+    /// 5.9 GB, OOM) even though every root was already resolved.
+    /// Slower per lookup, so opt-in only.
+    sorted_len: Option<usize>,
 }
 
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -25,8 +33,15 @@ impl KeyIndex {
     }
 
     pub(crate) fn build_with(n: usize, key_at: impl Fn(usize) -> u128) -> Self {
+        if std::env::var_os("SH33_BINARY_INDEX").is_some() {
+            assert!(
+                (1..n).all(|i| key_at(i - 1) < key_at(i)),
+                "SH33_BINARY_INDEX requires strictly sorted keys"
+            );
+            return KeyIndex { slots: Vec::new(), sorted_len: Some(n) };
+        }
         let capacity = (n * 5 / 4).max(16);
-        let mut index = KeyIndex { slots: vec![EMPTY_SLOT; capacity] };
+        let mut index = KeyIndex { slots: vec![EMPTY_SLOT; capacity], sorted_len: None };
         for i in 0..n {
             let k = key_at(i);
             let mut slot = index.home(k);
@@ -46,6 +61,9 @@ impl KeyIndex {
     /// are rarely touched).
     /// Prefetch the home slot cache line for a coming lookup.
     pub(crate) fn prefetch(&self, key: u128) {
+        if self.sorted_len.is_some() {
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
         unsafe {
             let slot = self.home(key);
@@ -57,6 +75,7 @@ impl KeyIndex {
     }
 
     pub(crate) fn get_store(&self, key: u128, store: &KeyStore) -> Option<u32> {
+        assert!(self.sorted_len.is_none(), "get_store unsupported in binary-index mode");
         let capacity = self.slots.len();
         let lo = key as u64;
         let hi = (key >> 64) as u32;
@@ -82,6 +101,18 @@ impl KeyIndex {
     }
 
     pub(crate) fn get(&self, key: u128, key_at: impl Fn(u32) -> u128) -> Option<u32> {
+        if let Some(n) = self.sorted_len {
+            let (mut lo, mut hi) = (0usize, n);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                match key_at(mid as u32).cmp(&key) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => return Some(mid as u32),
+                }
+            }
+            return None;
+        }
         let capacity = self.slots.len();
         let mut slot = self.home(key);
         loop {

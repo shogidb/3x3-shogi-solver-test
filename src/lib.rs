@@ -3295,9 +3295,15 @@ fn perpetual_dtm_filtered(
                 // SSD (arrays.bin) during generation to leave RAM
                 // for the intern table, loaded after generation.
                 {
-                    let data = std::fs::read(&arrays_path).expect("arrays reload");
-                    assert_eq!(data.len(), processed * 8);
-                    for (idx, rec) in data.chunks_exact(8).enumerate() {
+                    // Stream: whole-file read is 1.8 GB at
+                    // processed 225M and OOMed rebuild peak.
+                    let mut f = std::io::BufReader::with_capacity(
+                        1 << 20,
+                        std::fs::File::open(&arrays_path).expect("arrays reload"),
+                    );
+                    let mut rec = [0u8; 8];
+                    for idx in 0..processed {
+                        f.read_exact(&mut rec).unwrap();
                         if idx % 64 == 0 { turn_bits.push(0); }
                         if rec[2] != 0 {
                             let last = turn_bits.len() - 1;
@@ -3455,11 +3461,15 @@ fn perpetual_dtm_filtered(
             drop(slot_ids);
             // Load per-state arrays now that intern table is gone.
             {
-                let data = std::fs::read(&arrays_path).expect("arrays load");
-                assert_eq!(data.len(), processed * 8);
+                let mut f = std::io::BufReader::with_capacity(
+                    1 << 20,
+                    std::fs::File::open(&arrays_path).expect("arrays load"),
+                );
                 term.reserve(processed);
                 succ_off.reserve(processed);
-                for rec in data.chunks_exact(8) {
+                let mut rec = [0u8; 8];
+                for _ in 0..processed {
+                    f.read_exact(&mut rec).unwrap();
                     term.push(i16::from_le_bytes(rec[0..2].try_into().unwrap()));
                     succ_off.push(u32::from_le_bytes(rec[4..8].try_into().unwrap()));
                 }

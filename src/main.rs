@@ -152,6 +152,28 @@ fn main() {
                 start.elapsed().as_secs_f64()
             );
         }
+        Some("verify-v4") => {
+            // Exhaustive exact-DTM recurrence census: v3 input
+            // (mate/perpetual classification) + v4 output.
+            let sol = Solution::load(std::path::Path::new(args.get(2).expect("v3 tb")))
+                .expect("load v3");
+            let v4 = Solution::load(std::path::Path::new(args.get(3).expect("v4 tb")))
+                .expect("load v4");
+            assert_eq!(sol.keys, v4.keys, "key sets differ");
+            let start = Instant::now();
+            match verify_exact_dtm(&sol, &v4.dtm) {
+                Ok((mw, ml, pw, pl, dr)) => println!(
+                    "verify-v4 {} OK positions {} mate_win {mw} mate_loss {ml} pwin {pw} ploss {pl} draw {dr} max_exact_dtm {} time {:.3}s",
+                    material_to_str(sol.material), sol.len(),
+                    v4.dtm.iter().max().copied().unwrap_or(-1),
+                    start.elapsed().as_secs_f64()
+                ),
+                Err(e) => {
+                    println!("verify-v4 {} FAILED: {e}", material_to_str(sol.material));
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("hardest-tb") => {
             // Hardest sente-to-move wins in a compact tb file:
             // JSON with all canonical positions tied for 1st

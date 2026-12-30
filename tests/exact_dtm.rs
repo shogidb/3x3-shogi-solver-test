@@ -809,3 +809,23 @@ fn checkpoint_filtered_round_resume_sspp() {
     ckpt_cleanup(&path);
     ckpt_cleanup(&filtered);
 }
+
+#[test]
+fn verify_exact_dtm_census_accepts_and_rejects() {
+    // GGGG: production exact DTM passes the exhaustive census;
+    // corrupting one perpetual DTM by +2 (parity-preserving) or
+    // one mate DTM must be rejected.
+    let sol = solve(material_from_str("GGGG").unwrap());
+    let all = exact_dtm_all(&sol);
+    let (mw, ml, pw, pl, dr) = verify_exact_dtm(&sol, &all).expect("census passes");
+    assert_eq!(mw + ml + pw + pl + dr, sol.len());
+    assert!(pw > 0 && pl > 0, "GGGG has perpetual positions");
+    let mut bad = all.clone();
+    let i = (0..sol.len()).find(|&i| sol.value[i] == 1).unwrap();
+    bad[i] += 2;
+    assert!(verify_exact_dtm(&sol, &bad).is_err(), "mate corruption rejected");
+    let mut bad2 = all.clone();
+    let j = (0..sol.len()).find(|&j| sol.value[j] == 0 && sol.perpetual[j] == 1).unwrap();
+    bad2[j] += 2;
+    assert!(verify_exact_dtm(&sol, &bad2).is_err(), "pwin corruption rejected");
+}

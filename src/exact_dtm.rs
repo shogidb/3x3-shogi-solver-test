@@ -461,3 +461,94 @@ pub(crate) fn exact_dtm_all_worklist(
     );
     exact
 }
+
+/// Exhaustive exact-DTM verification census over ALL positions:
+/// mate positions must satisfy recurrence equality, perpetual
+/// positions the fresh-value inequalities (equality need not hold:
+/// history shortening), genuine draws must be -1. This is the
+/// acceptance check for HASH64-memo conversions (owner-approved
+/// 2026-12-31): a 64-bit hash collision corrupting a root value
+/// would break parity/bounds/recurrence somewhere in the census.
+/// Returns (mate_win, mate_loss, pwin, ploss, draw) counts.
+pub fn verify_exact_dtm(sol: &Solution, exact: &[i16]) -> Result<(usize, usize, usize, usize, usize), String> {
+    if exact.len() != sol.len() {
+        return Err(format!("length {} != positions {}", exact.len(), sol.len()));
+    }
+    let index = KeyIndex::build_with(sol.keys.len(), |i| sol.keys[i]);
+    let (mut mw, mut ml, mut pw, mut pl, mut dr) = (0, 0, 0, 0, 0);
+    for i in 0..sol.len() {
+        let pos = Position::from_key(sol.keys[i]);
+        let succ: Vec<(i8, i8, i16)> = legal_moves(&pos)
+            .iter()
+            .map(|&mv| {
+                let idx = index
+                    .get(canonical_key(&apply(&pos, mv)), |j| sol.keys[j as usize])
+                    .ok_or_else(|| format!("successor not in space at {}", pos.to_sfen()))?
+                    as usize;
+                Ok::<_, String>((sol.value[idx], sol.perpetual[idx], exact[idx]))
+            })
+            .collect::<Result<_, _>>()?;
+        let losing = |&(v, p, _): &(i8, i8, i16)| v == -1 || (v == 0 && p == -1);
+        let bad = |what: &str| format!("{what} at {} exact={}", pos.to_sfen(), exact[i]);
+        match (sol.value[i], sol.perpetual[i]) {
+            (1, _) => {
+                mw += 1;
+                if !(exact[i] >= 1 && exact[i] % 2 == 1 && exact[i] <= sol.dtm[i]) {
+                    return Err(bad("mate-win bounds"));
+                }
+                let best = succ.iter().filter(|&s| losing(s)).map(|s| s.2).min()
+                    .ok_or_else(|| bad("mate win w/o losing successor"))?;
+                if exact[i] != best + 1 {
+                    return Err(bad("mate-win recurrence"));
+                }
+            }
+            (-1, _) => {
+                ml += 1;
+                if !(exact[i] >= 0 && exact[i] % 2 == 0 && exact[i] <= sol.dtm[i]) {
+                    return Err(bad("mate-loss bounds"));
+                }
+                if sol.dtm[i] == 0 {
+                    if exact[i] != 0 {
+                        return Err(bad("terminal loss"));
+                    }
+                } else {
+                    let worst = succ.iter().map(|s| s.2).max().unwrap();
+                    if exact[i] != worst + 1 {
+                        return Err(bad("mate-loss recurrence"));
+                    }
+                }
+            }
+            (0, 1) => {
+                pw += 1;
+                if !(exact[i] >= 1 && exact[i] % 2 == 1) {
+                    return Err(bad("pwin parity"));
+                }
+                if !succ.iter().any(|s| losing(s)) {
+                    return Err(bad("pwin w/o losing succ"));
+                }
+                if !succ.iter().filter(|&s| losing(s)).all(|s| s.2 >= exact[i] - 1) {
+                    return Err(bad("pwin has faster losing succ"));
+                }
+            }
+            (0, -1) => {
+                pl += 1;
+                if !(exact[i] >= 2 && exact[i] % 2 == 0) {
+                    return Err(bad("ploss parity/bound"));
+                }
+                if !succ.iter().all(|s| s.0 == 1 || (s.0 == 0 && s.1 == 1)) {
+                    return Err(bad("ploss with non-win succ"));
+                }
+                if !succ.iter().any(|s| s.2 >= exact[i] - 1) {
+                    return Err(bad("ploss with only faster win succ"));
+                }
+            }
+            _ => {
+                dr += 1;
+                if exact[i] != -1 {
+                    return Err(bad("genuine draw"));
+                }
+            }
+        }
+    }
+    Ok((mw, ml, pw, pl, dr))
+}

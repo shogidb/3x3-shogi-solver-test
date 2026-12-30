@@ -3569,7 +3569,9 @@ fn perpetual_dtm_filtered(
 
 
 mod exact_dtm;
-pub use exact_dtm::{exact_dtm, exact_dtm_all, exact_dtm_all_with_checkpoint, predecessors};
+pub use exact_dtm::{
+    exact_dtm, exact_dtm_all, exact_dtm_all_with_checkpoint, predecessors, verify_exact_dtm,
+};
 #[cfg(test)]
 pub(crate) use exact_dtm::{exact_dtm_all_legacy, exact_dtm_all_worklist};
 

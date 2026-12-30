@@ -3366,13 +3366,23 @@ fn perpetual_dtm_filtered(
                     // under VM-restart/memory pressure hard root
                     // sections take >6 min per 256 roots, so runs
                     // died before flush and lost all progress;
-                    // 2026-12-30 RRGLPP stuck 63 min.)
+                    // 2026-12-30 RRGLPP stuck 63 min.) Also flush
+                    // on a 5 s timer: under cell restarts the live
+                    // window can be only a few minutes, and a hard
+                    // section (~6 s/root) then completes fewer
+                    // than 32 roots per window, so count-only
+                    // flushing loses every completed root
+                    // (2026-12-30 RRGLPP stuck at 32480 filtered
+                    // roots for 58 min across two restarts).
+                    // Timer flush bounds the loss to ~5 s of work
+                    // at ~15 ms sync per 5 s of search.
                     struct Checkpoint {
                         file: Option<std::fs::File>,
                         attacker: u8,
                         hash: u64,
                         buf: String,
                         pending: usize,
+                        last_flush: std::time::Instant,
                     }
                     impl Checkpoint {
                         fn record(&mut self, i: usize, v: i32) {
@@ -3387,7 +3397,10 @@ fn perpetual_dtm_filtered(
                                 checkpoint_line_checksum(self.hash, self.attacker, i, v)
                             );
                             self.pending += 1;
-                            if self.pending >= 32 {
+                            if self.pending >= 32
+                                || self.last_flush.elapsed()
+                                    >= std::time::Duration::from_secs(5)
+                            {
                                 self.flush();
                             }
                         }
@@ -3399,6 +3412,7 @@ fn perpetual_dtm_filtered(
                             }
                             self.buf.clear();
                             self.pending = 0;
+                            self.last_flush = std::time::Instant::now();
                         }
                     }
                     let mut ckpt = Checkpoint {
@@ -3413,6 +3427,7 @@ fn perpetual_dtm_filtered(
                         hash: ckpt_hash,
                         buf: String::new(),
                         pending: 0,
+                        last_flush: std::time::Instant::now(),
                     };
                     if std::env::var_os("SH33_PERP_RETRO").is_some() {
                         let mut roots: Vec<(usize, Vec<u32>)> = Vec::new();

@@ -311,7 +311,7 @@ function signatureOf(pos) {
 // All 4-piece (196), 5-piece (402) and 725 of 729 6-piece signatures
 // are available; each tablebase is fetched on demand (zstd,
 // decompressed in the browser via fzstd). 6-piece tables are hosted
-// temporarily on shard Pages sites 3x3-shogi-solver-01..07 (release
+// temporarily on shard Pages sites 3x3-shogi-test-01..07 (release
 // assets bundled same-origin there); SHARD6[i] is the shard digit for
 // SIG6[i].
 const SIG4 = "BBGG BBGL BBGN BBGP BBGS BBLL BBLP BBNL BBNN BBNP BBPP BBSL BBSN BBSP BBSS BGGG BGGL BGGN BGGP BGGS BGLL BGLP BGNL BGNN BGNP BGPP BGSL BGSN BGSP BGSS BLLL BLLP BLPP BNLL BNLP BNNL BNNN BNNP BNPP BPPP BSLL BSLP BSNL BSNN BSNP BSPP BSSL BSSN BSSP BSSS GGGG GGGL GGGN GGGP GGGS GGLL GGLP GGNL GGNN GGNP GGPP GGSL GGSN GGSP GGSS GLLL GLLP GLPP GNLL GNLP GNNL GNNN GNNP GNPP GPPP GSLL GSLP GSNL GSNN GSNP GSPP GSSL GSSN GSSP GSSS LLLL LLLP LLPP LPPP NLLL NLLP NLPP NNLL NNLP NNNL NNNN NNNP NNPP NPPP PPPP RBBG RBBL RBBN RBBP RBBS RBGG RBGL RBGN RBGP RBGS RBLL RBLP RBNL RBNN RBNP RBPP RBSL RBSN RBSP RBSS RGGG RGGL RGGN RGGP RGGS RGLL RGLP RGNL RGNN RGNP RGPP RGSL RGSN RGSP RGSS RLLL RLLP RLPP RNLL RNLP RNNL RNNN RNNP RNPP RPPP RRBB RRBG RRBL RRBN RRBP RRBS RRGG RRGL RRGN RRGP RRGS RRLL RRLP RRNL RRNN RRNP RRPP RRSL RRSN RRSP RRSS RSLL RSLP RSNL RSNN RSNP RSPP RSSL RSSN RSSP RSSS SLLL SLLP SLPP SNLL SNLP SNNL SNNN SNNP SNPP SPPP SSLL SSLP SSNL SSNN SSNP SSPP SSSL SSSN SSSP SSSS".split(" ");
@@ -321,7 +321,7 @@ const SHARD6 = "1166561216263476164743252437116375537531121712452533566727471724
 const SHARD_OF = new Map(SIG6.map((sig, i) => [sig, SHARD6[i]]));
 const AVAILABLE = new Set([...SIG4, ...SIG5, ...SIG6]);
 const tableUrl = (sig) => sig.length === 6
-  ? `https://shogigod.github.io/3x3-shogi-solver-0${SHARD_OF.get(sig)}/tb6/${sig}.tb.zst`
+  ? `https://shogigod.github.io/3x3-shogi-test-0${SHARD_OF.get(sig)}/tb6/${sig}.tb.zst`
   : `tb${sig.length}/${sig}.tb.zst`;
 const tables = new Map(); // signature -> {lo, hi, codes, size} sorted keys
 function decodeTable(buf, sig) {

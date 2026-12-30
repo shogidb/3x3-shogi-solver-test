@@ -3174,8 +3174,15 @@ fn perpetual_dtm_filtered(
                 .and_then(|v| v.parse().ok())
                 .filter(|&v: &usize| v.is_power_of_two())
                 .unwrap_or(1 << 20);
-            let mut slots: Vec<u64> = vec![0; init_slots];
-            let mut slot_ids: Vec<u32> = vec![0; init_slots];
+            // Intern table on SSD via mmap: RAM tables OOMed when
+            // doubling past 268M slots (see MmapVec). Pre-size via
+            // SH33_RETRO_SLOTS to avoid rehash growth.
+            let slots_path = format!("{scratch_prefix}-slots.bin");
+            let ids_path = format!("{scratch_prefix}-slotids.bin");
+            let mut slots: MmapVec<u64> =
+                MmapVec::new(std::path::Path::new(&slots_path), init_slots);
+            let mut slot_ids: MmapVec<u32> =
+                MmapVec::new(std::path::Path::new(&ids_path), init_slots);
             let mut count = 0usize;
             let mut root_ids: Vec<(usize, u32)> = Vec::new();
             let mut succ_off: Vec<u32> = vec![0];
@@ -3243,8 +3250,14 @@ fn perpetual_dtm_filtered(
                         };
                         f.read_exact(bytes).unwrap();
                         if (id + 1) * 20 > slots.len() * 17 {
-                            let mut new_slots = vec![0u64; slots.len() * 2];
-                            let mut new_ids = vec![0u32; slots.len() * 2];
+                            let mut new_slots = MmapVec::new(
+                                std::path::Path::new(&format!("{slots_path}.grow")),
+                                slots.len() * 2,
+                            );
+                            let mut new_ids = MmapVec::new(
+                                std::path::Path::new(&format!("{ids_path}.grow")),
+                                slots.len() * 2,
+                            );
                             let mask = new_slots.len() - 1;
                             for (i, &h) in slots.iter().enumerate() {
                                 if h == 0 { continue; }
@@ -3317,8 +3330,14 @@ fn perpetual_dtm_filtered(
                 ($state:expr) => {{
                     let state: &[u32] = $state;
                     if (count + 1) * 20 > slots.len() * 17 {
-                        let mut new_slots = vec![0u64; slots.len() * 2];
-                        let mut new_ids = vec![0u32; slots.len() * 2];
+                        let mut new_slots = MmapVec::new(
+                            std::path::Path::new(&format!("{slots_path}.grow")),
+                            slots.len() * 2,
+                        );
+                        let mut new_ids = MmapVec::new(
+                            std::path::Path::new(&format!("{ids_path}.grow")),
+                            slots.len() * 2,
+                        );
                         let mask = new_slots.len() - 1;
                         for (i, &h) in slots.iter().enumerate() {
                             if h == 0 { continue; }
@@ -4361,7 +4380,7 @@ pub(crate) use enumerate::{enumerate_canonical_store, enumerate_positions_canoni
 pub(crate) use enumerate::enumerate_positions;
 
 mod keystore;
-pub(crate) use keystore::{KeyIndex, KeyStore};
+pub(crate) use keystore::{KeyIndex, KeyStore, MmapVec};
 
 mod lean;
 pub(crate) use lean::{solve_lean, solve_lean_core};

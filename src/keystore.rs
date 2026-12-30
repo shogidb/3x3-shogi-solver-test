@@ -131,6 +131,57 @@ impl KeyIndex {
     }
 }
 
+/// File-backed (mmap) fixed-size array of POD values, zero-filled.
+/// For the compact attractor intern table: at ~230M discovered
+/// states the RAM slot table (u64 hash + u32 id per slot) must
+/// double from 268M to 536M slots, and old+new tables together
+/// OOMed (peak RSS 5.8 GB). mmap pages are evictable page cache,
+/// so a pre-sized table on SSD does not count against the limit
+/// the same way. No munmap on drop (process-lifetime tables).
+pub(crate) struct MmapVec<T: Copy> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T: Copy> MmapVec<T> {
+    pub(crate) fn new(path: &std::path::Path, len: usize) -> Self {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .expect("mmap vec file");
+        let bytes = len * std::mem::size_of::<T>();
+        file.set_len(bytes as u64).expect("mmap vec size");
+        extern "C" {
+            fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        }
+        let ptr = unsafe { mmap(std::ptr::null_mut(), bytes, 1 | 2, 1, file.as_raw_fd(), 0) };
+        assert!(ptr as isize != -1, "mmap failed");
+        MmapVec { ptr: ptr as *mut T, len }
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }.iter()
+    }
+}
+
+impl<T: Copy> std::ops::Index<usize> for MmapVec<T> {
+    type Output = T;
+    fn index(&self, i: usize) -> &T {
+        unsafe { &*self.ptr.add(i) }
+    }
+}
+impl<T: Copy> std::ops::IndexMut<usize> for MmapVec<T> {
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        unsafe { &mut *self.ptr.add(i) }
+    }
+}
+
 /// Position keys stored structure-of-arrays style: the 97-bit key as
 /// a u64 low part, a u32 high part, and the top bit in a bitset =
 /// 12.125 B/position instead of 16 for Vec<u128>. Used inside the

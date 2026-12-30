@@ -162,6 +162,23 @@ impl<T: Copy> MmapVec<T> {
         assert!(ptr as isize != -1, "mmap failed");
         MmapVec { ptr: ptr as *mut T, len }
     }
+    /// Open an existing file without truncating (contents kept).
+    pub(crate) fn open_existing(path: &std::path::Path, len: usize) -> Self {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("mmap vec reopen");
+        let bytes = len * std::mem::size_of::<T>();
+        assert_eq!(file.metadata().unwrap().len(), bytes as u64, "mmap vec size mismatch");
+        extern "C" {
+            fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        }
+        let ptr = unsafe { mmap(std::ptr::null_mut(), bytes, 1 | 2, 1, file.as_raw_fd(), 0) };
+        assert!(ptr as isize != -1, "mmap failed");
+        MmapVec { ptr: ptr as *mut T, len }
+    }
     pub(crate) fn len(&self) -> usize {
         self.len
     }

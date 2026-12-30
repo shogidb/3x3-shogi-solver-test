@@ -3161,13 +3161,22 @@ fn perpetual_dtm_filtered(
             let succ_path = format!("{scratch_prefix}-succ.bin");
             let pred_path = format!("{scratch_prefix}-pred.bin");
             // --- generation ---
-            let mut slots: Vec<u64> = vec![0; 1 << 20];
-            let mut slot_ids: Vec<u32> = vec![0; 1 << 20];
+            // Pre-size intern table (SH33_RETRO_SLOTS) to avoid
+            // grow transient old+new tables OOMing at ~90M states
+            // (RRGLLP attractor, peak RSS 5.9GB, rc -9).
+            let init_slots: usize = std::env::var("SH33_RETRO_SLOTS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&v: &usize| v.is_power_of_two())
+                .unwrap_or(1 << 20);
+            let mut slots: Vec<u64> = vec![0; init_slots];
+            let mut slot_ids: Vec<u32> = vec![0; init_slots];
             let mut count = 0usize;
             let mut root_ids: Vec<(usize, u32)> = Vec::new();
             let mut succ_off: Vec<u32> = vec![0];
-            let mut term: Vec<i32> = Vec::new();
-            let mut turn_of: Vec<bool> = Vec::new(); // compact path
+            // Compact arrays: term i16 (INF = i16::MAX), turn bitset.
+            let mut term: Vec<i16> = Vec::new();
+            let mut turn_bits: Vec<u64> = Vec::new();
             let states_file = std::fs::File::create(&states_path).expect("states scratch");
             let mut states_writer = BufWriter::with_capacity(1 << 20, states_file);
             let succ_file = std::fs::File::create(&succ_path).expect("succ scratch");
@@ -3176,7 +3185,7 @@ fn perpetual_dtm_filtered(
             macro_rules! intern {
                 ($state:expr) => {{
                     let state: &[u32] = $state;
-                    if (count + 1) * 10 > slots.len() * 7 {
+                    if (count + 1) * 20 > slots.len() * 17 {
                         let mut new_slots = vec![0u64; slots.len() * 2];
                         let mut new_ids = vec![0u32; slots.len() * 2];
                         let mask = new_slots.len() - 1;
@@ -3227,10 +3236,14 @@ fn perpetual_dtm_filtered(
                 let bytes = unsafe { std::slice::from_raw_parts_mut(state.as_mut_ptr() as *mut u8, len * 4) };
                 read_file.read_exact(bytes).unwrap();
                 let pos = self.positions[state[0] as usize];
-                turn_of.push(pos.turn == self.attacker);
+                if processed % 64 == 0 { turn_bits.push(0); }
+                if pos.turn == self.attacker {
+                    let last = turn_bits.len() - 1;
+                    turn_bits[last] |= 1u64 << (processed % 64);
+                }
                 let trans = self.transitions(&state);
                 if trans.is_empty() {
-                    term.push(if pos.turn == self.attacker { INF } else { 0 });
+                    term.push(if pos.turn == self.attacker { i16::MAX } else { 0 });
                 } else {
                     let mut t = if pos.turn == self.attacker { INF } else { -INF };
                     for (tv, ns) in trans {
@@ -3242,7 +3255,7 @@ fn perpetual_dtm_filtered(
                             succ_count += 1;
                         }
                     }
-                    term.push(t);
+                    term.push(t.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
                 }
                 succ_off.push(succ_count);
                 processed += 1;
@@ -3352,12 +3365,19 @@ fn perpetual_dtm_filtered(
                 out.flush().unwrap();
                 for p in &chunk_files { let _ = std::fs::remove_file(p); }
             }
-            let mut outdeg: Vec<u32> = (0..n).map(|i| succ_off[i + 1] - succ_off[i]).collect();
+            let mut outdeg: Vec<u8> = (0..n)
+                .map(|i| {
+                    let d = succ_off[i + 1] - succ_off[i];
+                    assert!(d <= u8::MAX as u32, "outdeg {d}");
+                    d as u8
+                })
+                .collect();
             drop(succ_off);
             // --- attractor bucket queue ---
             let pred_file = std::fs::File::open(&pred_path).unwrap();
-            let mut dist = vec![-1i32; n];
-            let mut worst = vec![-INF; n];
+            let mut dist = vec![-1i16; n];
+            let mut worst = vec![i16::MIN; n];
+            let turn_of = |id: usize| turn_bits[id >> 6] >> (id & 63) & 1 == 1;
             let mut layers: Vec<Vec<u32>> = Vec::new();
             macro_rules! push_layer {
                 ($d:expr, $id:expr) => {{
@@ -3370,12 +3390,12 @@ fn perpetual_dtm_filtered(
                 }};
             }
             for id in 0..n {
-                if turn_of[id] {
-                    if term[id] < INF { push_layer!(term[id], id as u32); }
+                if turn_of(id) {
+                    if term[id] < i16::MAX { push_layer!(term[id] as i32, id as u32); }
                 } else {
                     worst[id] = term[id];
-                    if outdeg[id] == 0 && term[id] < INF {
-                        push_layer!(term[id], id as u32);
+                    if outdeg[id] == 0 && term[id] < i16::MAX {
+                        push_layer!(term[id] as i32, id as u32);
                     }
                 }
             }
@@ -3387,7 +3407,7 @@ fn perpetual_dtm_filtered(
                 for id in layer {
                     let id = id as usize;
                     if dist[id] >= 0 { continue; }
-                    dist[id] = d as i32;
+                    dist[id] = d as i16;
                     let (a, b) = (pred_off[id] as usize, pred_off[id + 1] as usize);
                     if a == b { continue; }
                     pred_buf.resize(b - a, 0);
@@ -3396,13 +3416,13 @@ fn perpetual_dtm_filtered(
                     for &p in &pred_buf {
                         let p = p as usize;
                         if dist[p] >= 0 { continue; }
-                        if turn_of[p] {
+                        if turn_of(p) {
                             push_layer!(d as i32 + 1, p as u32);
                         } else {
-                            worst[p] = worst[p].max(d as i32 + 1);
+                            worst[p] = worst[p].max((d + 1) as i16);
                             outdeg[p] -= 1;
-                            if outdeg[p] == 0 && worst[p] < INF {
-                                push_layer!(worst[p], p as u32);
+                            if outdeg[p] == 0 && worst[p] < i16::MAX {
+                                push_layer!(worst[p] as i32, p as u32);
                             }
                         }
                     }
@@ -3415,7 +3435,7 @@ fn perpetual_dtm_filtered(
             let _ = std::fs::remove_file(&states_path);
             let _ = std::fs::remove_file(&succ_path);
             let _ = std::fs::remove_file(&pred_path);
-            root_ids.iter().map(|&(i, id)| (i, dist[id as usize])).collect()
+            root_ids.iter().map(|&(i, id)| (i, dist[id as usize] as i32)).collect()
         }
 
         /// Exact DTM by retrograde attractor over the abstract

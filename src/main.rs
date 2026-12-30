@@ -174,6 +174,46 @@ fn main() {
                 }
             }
         }
+        Some("trap-metric") => {
+            // Approach-1 exit-DTM metric stats; with a v4 tb as
+            // second arg, compare against exact DTM.
+            let sol = Solution::load(std::path::Path::new(args.get(2).expect("v3 tb")))
+                .expect("load v3");
+            let start = Instant::now();
+            let metric = trap_metric(&sol, None);
+            let exact = args.get(3).map(|p| {
+                let v4 = Solution::load(std::path::Path::new(p)).expect("load v4");
+                assert_eq!(sol.keys, v4.keys, "key sets differ");
+                v4.dtm
+            });
+            let (mut perp, mut equal, mut gap_sum, mut gap_max, mut viol) =
+                (0usize, 0usize, 0i64, 0i16, 0usize);
+            let mut hist: std::collections::BTreeMap<i16, usize> = Default::default();
+            for i in 0..sol.len() {
+                if sol.value[i] == 0 && sol.perpetual[i] != 0 {
+                    perp += 1;
+                    *hist.entry(metric[i]).or_default() += 1;
+                    if let Some(exact) = &exact {
+                        if metric[i] > exact[i] {
+                            viol += 1;
+                        }
+                        if metric[i] == exact[i] {
+                            equal += 1;
+                        }
+                        gap_sum += (exact[i] - metric[i]) as i64;
+                        gap_max = gap_max.max(exact[i] - metric[i]);
+                    }
+                }
+            }
+            println!(
+                "trap-metric {} perpetual {perp} metric_max {} equal {equal} viol {viol} gap_mean {:.2} gap_max {gap_max} time {:.3}s",
+                material_to_str(sol.material),
+                hist.keys().max().copied().unwrap_or(-1),
+                if perp > 0 { gap_sum as f64 / perp as f64 } else { 0.0 },
+                start.elapsed().as_secs_f64()
+            );
+            println!("metric hist {hist:?}");
+        }
         Some("hardest-tb") => {
             // Hardest sente-to-move wins in a compact tb file:
             // JSON with all canonical positions tied for 1st

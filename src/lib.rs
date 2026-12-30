@@ -2002,6 +2002,7 @@ struct FilterStats {
     roots_computed: usize,
     roots_total: usize,
     valve_tripped: usize,
+    hard_roots: usize,
 }
 
 /// Checkpoint format version. Increment whenever perpetual-DTM
@@ -2650,6 +2651,17 @@ fn perpetual_dtm_filtered(
         memo_cap: Option<usize>,
         exact: bool,
         mate_dtm: Option<&'a [i16]>,
+        // Per-root solve-call budget (SH33_PERP_ROOT_BUDGET):
+        // exceeding it sets `aborted`, which propagates up the
+        // recursion as a flag (release profile is panic=abort,
+        // so panic/catch_unwind cannot signal this); the root
+        // loop defers the root to the hard set instead of
+        // blocking on it head-of-line. No memo entry is written
+        // for an aborted call, so memo contents stay valid.
+        calls: u64,
+        root_start_calls: u64,
+        root_budget: u64,
+        aborted: bool,
     }
     impl Search<'_> {
         /// (value, dtm, perpetual) of a full position, via canonical key.
@@ -2696,6 +2708,14 @@ fn perpetual_dtm_filtered(
         /// collapses histories that the naive sequence state
         /// distinguishes.
         fn solve(&mut self, state: &[u32], mut alpha: i32, mut beta: i32) -> i32 {
+            if self.aborted {
+                return 0;
+            }
+            self.calls += 1;
+            if self.root_budget > 0 && self.calls - self.root_start_calls > self.root_budget {
+                self.aborted = true;
+                return 0;
+            }
             if self.exact {
                 // Exact DP: full window everywhere, exact-only memo.
                 // No alpha-beta/PVS bound is ever returned or stored.
@@ -2896,6 +2916,9 @@ fn perpetual_dtm_filtered(
                         break;
                     }
                 }
+            }
+            if self.aborted {
+                return 0;
             }
             let result = if !any_legal {
                 if mover == self.attacker {
@@ -3750,6 +3773,13 @@ fn perpetual_dtm_filtered(
                             .and_then(|v| v.parse().ok()),
                         exact: std::env::var_os("SH33_PERP_EXACT").is_some(),
                         mate_dtm,
+                        calls: 0,
+                        root_start_calls: 0,
+                        root_budget: std::env::var("SH33_PERP_ROOT_BUDGET")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0),
+                        aborted: false,
                     };
                     // Checkpoint/resume: validated once by
                     // load_checkpoint before the attacker loop;
@@ -3896,6 +3926,37 @@ fn perpetual_dtm_filtered(
                         .ok()
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(0);
+                    // Hard-root deferral: roots that exceeded the
+                    // per-root budget in an earlier run are listed
+                    // in SH33_PERP_HARD_FILE ("attacker index" per
+                    // line) and skipped here; new budget overruns
+                    // are appended. The attractor phase
+                    // (SH33_PERP_RETRO) ignores the file and
+                    // computes all non-checkpointed roots.
+                    let hard_path = std::env::var("SH33_PERP_HARD_FILE").ok();
+                    let mut hard_known: std::collections::HashSet<usize> = Default::default();
+                    if let Some(p) = &hard_path {
+                        if let Ok(text) = std::fs::read_to_string(p) {
+                            for line in text.lines() {
+                                let mut f = line.split_whitespace();
+                                if let (Some(a), Some(i)) = (f.next(), f.next()) {
+                                    if a.parse::<u8>() == Ok(attacker) {
+                                        if let Ok(i) = i.parse::<usize>() {
+                                            hard_known.insert(i);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Metric guess seeding (approach 1): exact DTM
+                    // is metric + ~26 on average (RRGLPP).
+                    let metric_guess: Option<Vec<i16>> =
+                        if std::env::var_os("SH33_PERP_METRIC_GUESS").is_some() {
+                            Some(crate::trap_metric(solution, mate_dtm))
+                        } else {
+                            None
+                        };
                     let mut roots_done = 0usize;
                     for i in 0..solution.keys.len() {
                         if solution.perpetual[i] == 0 {
@@ -3921,6 +3982,10 @@ fn perpetual_dtm_filtered(
                             results.push((i, v));
                             continue;
                         }
+                        if hard_known.contains(&i) {
+                            atk_stats.hard_roots += 1;
+                            continue;
+                        }
                         if std::env::var_os("SH33_PERP_PER_ROOT").is_some()
                             || (root_chunk > 0 && roots_done > 0 && roots_done % root_chunk == 0)
                         {
@@ -3935,12 +4000,20 @@ fn perpetual_dtm_filtered(
                         // MTD-f: null-window searches around a guess,
                         // reusing memo bounds; far fewer states than
                         // full-window alpha-beta on hard roots.
-                        let mut guess = 61;
+                        let mut guess = match &metric_guess {
+                            Some(m) if m[i] >= 0 => (m[i] as i32 + 26).max(1),
+                            _ => 61,
+                        };
+                        search.root_start_calls = search.calls;
+                        search.aborted = false;
                         let mut lo = -INF;
                         let mut hi = INF;
                         let v = loop {
                             let beta = guess.max(lo + 1);
                             let g = search.solve(&state, beta - 1, beta);
+                            if search.aborted {
+                                break 0;
+                            }
                             if g < beta {
                                 hi = g;
                                 guess = g;
@@ -3952,6 +4025,29 @@ fn perpetual_dtm_filtered(
                                 break lo;
                             }
                         };
+                        if search.aborted {
+                            // Defer to hard set. Memo entries from
+                            // completed subcalls remain valid
+                            // bounds/exact values; aborted calls
+                            // wrote none.
+                            search.aborted = false;
+                            atk_stats.hard_roots += 1;
+                            if let Some(p) = &hard_path {
+                                use std::io::Write as _;
+                                let mut f = std::fs::OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open(p)
+                                    .expect("open hard file");
+                                writeln!(f, "{attacker} {i}").expect("write hard file");
+                                f.sync_data().expect("sync hard file");
+                            }
+                            eprintln!(
+                                "[perpetual-dtm] attacker {attacker} root {i} deferred hard ({} done)",
+                                results.len()
+                            );
+                            continue;
+                        }
                         assert!(
                             v < INF,
                             "perpetual position {} has no finite DTM",
@@ -3979,9 +4075,23 @@ fn perpetual_dtm_filtered(
         stats.roots_computed += atk_stats.roots_computed;
         stats.roots_total += atk_stats.roots_total;
         stats.valve_tripped += atk_stats.valve_tripped;
+        stats.hard_roots += atk_stats.hard_roots;
         for (i, v) in results {
             sparse.push((i, v as i16));
         }
+    }
+    if stats.hard_roots > 0 {
+        // Easy roots are checkpointed; hard roots are listed in
+        // SH33_PERP_HARD_FILE for the shared-graph attractor
+        // phase (SH33_PERP_RETRO resumes the same checkpoint and
+        // computes exactly the remaining roots). Never return a
+        // partial result as if complete.
+        eprintln!(
+            "perpetual-dtm: {} hard roots deferred (budget exceeded); \
+             easy roots checkpointed, run attractor phase next",
+            stats.hard_roots
+        );
+        std::process::exit(3);
     }
     (sparse, stats)
 }
@@ -3993,6 +4103,9 @@ pub use exact_dtm::{
 };
 #[cfg(test)]
 pub(crate) use exact_dtm::{exact_dtm_all_legacy, exact_dtm_all_worklist};
+
+mod trap;
+pub use trap::trap_metric;
 
 mod enumerate;
 pub use enumerate::count_positions;

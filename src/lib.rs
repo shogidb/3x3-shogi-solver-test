@@ -2662,6 +2662,11 @@ fn perpetual_dtm_filtered(
         root_start_calls: u64,
         root_budget: u64,
         aborted: bool,
+        // Left-right mirror of each residual position (colour
+        // preserving symmetry): abstract states are canonicalised
+        // under it, halving the history-state graph.
+        mirror_idx: Vec<u32>,
+        mirror_search: bool,
     }
     impl Search<'_> {
         /// (value, dtm, perpetual) of a full position, via canonical key.
@@ -2693,6 +2698,28 @@ fn perpetual_dtm_filtered(
                 },
                 self.solution.perpetual[idx],
             )
+        }
+        /// Canonicalise an abstract state under left-right
+        /// mirror: mirrored current position and entries
+        /// (counts/flags preserved), entries re-sorted; take the
+        /// lexicographically smaller of state and mirror. Value
+        /// is invariant (mirror preserves colours and checks).
+        fn canonicalise(&self, state: &[u32]) -> Vec<u32> {
+            let mut mirrored: Vec<u32> = Vec::with_capacity(state.len());
+            mirrored.push(self.mirror_idx[state[0] as usize]);
+            let mut entries: Vec<u32> = state[1..]
+                .iter()
+                .map(|&e| {
+                    (e & !0x00ff_ffff) | self.mirror_idx[(e & 0x00ff_ffff) as usize]
+                })
+                .collect();
+            entries.sort_unstable_by_key(|e| e & 0x00ff_ffff);
+            mirrored.extend(entries);
+            if mirrored.as_slice() < state {
+                mirrored
+            } else {
+                state.to_vec()
+            }
         }
         /// Plies until the attacker wins from an abstract history
         /// state, or INF if the defender can avoid losing. State:
@@ -2889,8 +2916,15 @@ fn perpetual_dtm_filtered(
                             // bound-flagged memo entries, judged
                             // against the tightened window, matches
                             // retrograde exactly.
+                            let canon;
+                            let next_state: &[u32] = if self.mirror_search {
+                                canon = self.canonicalise(&new_state);
+                                &canon
+                            } else {
+                                &new_state
+                            };
                             let v = self.solve(
-                                &new_state,
+                                next_state,
                                 alpha.saturating_sub(1),
                                 beta.saturating_sub(1),
                             );
@@ -3028,7 +3062,7 @@ fn perpetual_dtm_filtered(
                 if track && !inserted {
                     new_state.push(next_idx | (1 << 24) | (1 << 26) | (1 << 27));
                 }
-                out.push((None, Some(new_state)));
+                out.push((None, Some(self.canonicalise(&new_state))));
             }
             out
         }
@@ -3780,6 +3814,11 @@ fn perpetual_dtm_filtered(
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(0),
                         aborted: false,
+                        mirror_idx: positions
+                            .iter()
+                            .map(|p| pos_index[&mirror(p).key()])
+                            .collect(),
+                        mirror_search: std::env::var_os("SH33_PERP_MIRROR").is_some(),
                     };
                     // Checkpoint/resume: validated once by
                     // load_checkpoint before the attacker loop;
@@ -3882,7 +3921,7 @@ fn perpetual_dtm_filtered(
                             if search.cyclic[root_idx as usize] {
                                 state.push(root_idx | (1 << 24) | (1 << 26) | (1 << 27));
                             }
-                            roots.push((i, state));
+                            roots.push((i, search.canonicalise(&state)));
                         }
                         // Optional root chunking bounds the abstract
                         // graph held in memory at once.
@@ -3996,6 +4035,9 @@ fn perpetual_dtm_filtered(
                         let mut state = vec![root_idx];
                         if search.cyclic[root_idx as usize] {
                             state.push(root_idx | (1 << 24) | (1 << 26) | (1 << 27));
+                        }
+                        if search.mirror_search {
+                            state = search.canonicalise(&state);
                         }
                         // MTD-f: null-window searches around a guess,
                         // reusing memo bounds; far fewer states than

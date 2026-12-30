@@ -414,4 +414,66 @@ impl Solution {
             canonical: true,
         })
     }
+
+    /// Load only the DTM array from a v4 file, verifying its key
+    /// stream against `expected_keys` on the fly. verify-v4 on the
+    /// largest signature (RBSNLP, 202.9M positions) cannot hold two
+    /// full Solutions (keys alone are 3.25 GB each).
+    pub fn load_v4_dtm(
+        path: &std::path::Path,
+        expected_keys: &[u128],
+    ) -> std::io::Result<Vec<i16>> {
+        let buf = std::fs::read(path)?;
+        let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad v4 tablebase");
+        if buf.len() < 24 || &buf[..8] != b"SH33C004" {
+            return Err(bad());
+        }
+        let n = u64::from_le_bytes(buf[16..24].try_into().map_err(|_| bad())?) as usize;
+        if n != expected_keys.len() {
+            return Err(bad());
+        }
+        let mut cursor = 24usize;
+        let mut read_varint = |cursor: &mut usize| -> std::io::Result<u128> {
+            let mut v: u128 = 0;
+            let mut shift = 0u32;
+            loop {
+                let b = *buf.get(*cursor).ok_or_else(bad)?;
+                *cursor += 1;
+                v |= ((b & 0x7f) as u128) << shift;
+                if b & 0x80 == 0 {
+                    return Ok(v);
+                }
+                shift += 7;
+                if shift >= 128 {
+                    return Err(bad());
+                }
+            }
+        };
+        let mut prev: u128 = 0;
+        for &expected in expected_keys {
+            prev = prev.checked_add(read_varint(&mut cursor)?).ok_or_else(bad)?;
+            if prev != expected {
+                return Err(bad());
+            }
+        }
+        let mut dtm = Vec::with_capacity(n);
+        for _ in 0..n {
+            let code = read_varint(&mut cursor)?;
+            match code {
+                0 => dtm.push(-1),
+                1 | 2 => return Err(bad()),
+                _ => {
+                    let d = code - 3;
+                    if d > i16::MAX as u128 {
+                        return Err(bad());
+                    }
+                    dtm.push(d as i16);
+                }
+            }
+        }
+        if cursor != buf.len() {
+            return Err(bad());
+        }
+        Ok(dtm)
+    }
 }

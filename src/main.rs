@@ -157,15 +157,17 @@ fn main() {
             // (mate/perpetual classification) + v4 output.
             let sol = Solution::load(std::path::Path::new(args.get(2).expect("v3 tb")))
                 .expect("load v3");
-            let v4 = Solution::load(std::path::Path::new(args.get(3).expect("v4 tb")))
-                .expect("load v4");
-            assert_eq!(sol.keys, v4.keys, "key sets differ");
+            let v4_dtm = Solution::load_v4_dtm(
+                std::path::Path::new(args.get(3).expect("v4 tb")),
+                &sol.keys,
+            )
+            .expect("load v4 dtm (key stream must match v3)");
             let start = Instant::now();
-            match verify_exact_dtm(&sol, &v4.dtm) {
+            match verify_exact_dtm(&sol, &v4_dtm) {
                 Ok((mw, ml, pw, pl, dr)) => println!(
                     "verify-v4 {} OK positions {} mate_win {mw} mate_loss {ml} pwin {pw} ploss {pl} draw {dr} max_exact_dtm {} time {:.3}s",
                     material_to_str(sol.material), sol.len(),
-                    v4.dtm.iter().max().copied().unwrap_or(-1),
+                    v4_dtm.iter().max().copied().unwrap_or(-1),
                     start.elapsed().as_secs_f64()
                 ),
                 Err(e) => {

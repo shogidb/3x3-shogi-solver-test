@@ -3223,6 +3223,24 @@ fn perpetual_dtm_filtered(
                 states_len = sl0;
                 read_offset = ro0;
                 root_ids = rids;
+                // Durability guard: a manifest is only written
+                // after fsync (below), so every file it names
+                // must already hold at least the manifest
+                // length. A shorter file means lost dirty pages
+                // (VM crash); set_len would silently zero-extend
+                // and corrupt the graph, so fail loudly instead.
+                for (path, len) in [
+                    (&states_path, states_len),
+                    (&succh_path, succ_count as u64 * 8),
+                    (&arrays_path, processed as u64 * 8),
+                    (&discovered_path(count), count as u64 * 16),
+                ] {
+                    let actual = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    assert!(
+                        actual >= len,
+                        "retro-batch scratch {path} is {actual} bytes, manifest needs {len}; refusing to zero-extend (lost writes?)"
+                    );
+                }
                 for (path, len) in [
                     (&states_path, states_len),
                     (&succh_path, succ_count as u64 * 8),
@@ -3466,6 +3484,7 @@ fn perpetual_dtm_filtered(
                     assert_eq!(dseen, old_count);
                     w.write_all(&out).unwrap();
                     w.flush().unwrap();
+                    w.get_ref().sync_data().unwrap();
                     drop(w);
                     count = old_count + new_records.len();
                     std::fs::rename(&tmp_path, discovered_path(count)).unwrap();
@@ -3495,6 +3514,13 @@ fn perpetual_dtm_filtered(
                 drop(arena);
                 drop(offsets);
                 states_writer.flush().unwrap();
+                // Manifest is the resume contract: everything it
+                // names must be durable before it is renamed in,
+                // or a VM crash can leave a manifest pointing
+                // past lost dirty pages.
+                states_writer.get_ref().sync_data().unwrap();
+                succh_writer.get_ref().sync_data().unwrap();
+                arrays_writer.get_ref().sync_data().unwrap();
                 // Manifest after discovered + states are durable.
                 {
                     let mut text =
@@ -3503,8 +3529,15 @@ fn perpetual_dtm_filtered(
                         text.push_str(&format!(" {i}:{id}"));
                     }
                     let tmp = format!("{manifest_path}.tmp");
-                    std::fs::write(&tmp, text).unwrap();
+                    {
+                        let mut f = std::fs::File::create(&tmp).unwrap();
+                        f.write_all(text.as_bytes()).unwrap();
+                        f.sync_data().unwrap();
+                    }
                     std::fs::rename(&tmp, &manifest_path).unwrap();
+                    if let Some(dir) = std::path::Path::new(&manifest_path).parent() {
+                        if let Ok(d) = std::fs::File::open(dir) { let _ = d.sync_all(); }
+                    }
                 }
                 if old_count != count {
                     let _ = std::fs::remove_file(discovered_path(old_count));
@@ -3895,10 +3928,36 @@ fn perpetual_dtm_filtered(
         // Records are 16 B: key, val, pad.
         fn sort_pairs(scratch_prefix: &str, tag: &str, in_path: &str, out_path: &str) {
             use std::io::{BufReader, BufWriter, Read, Write};
+            // Phase checkpoint: a completed sort leaves a marker
+            // holding the output size; re-entry after a kill skips
+            // it instead of re-sorting tens of GB. Chunking is
+            // likewise resumable once its marker exists (input is
+            // deleted only after every chunk is flushed).
+            let done_marker = format!("{out_path}.done");
+            if let Ok(text) = std::fs::read_to_string(&done_marker) {
+                if let Ok(want) = text.trim().parse::<u64>() {
+                    if std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0) == want && want > 0 {
+                        eprintln!("[retro-ext] sort {tag} already done ({want} bytes), skipping");
+                        return;
+                    }
+                }
+            }
+            let chunked_marker = format!("{scratch_prefix}-{tag}chunked.done");
             let chunk_pairs = 1usize << 25;
             let mut chunk_files: Vec<String> = Vec::new();
             let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(chunk_pairs);
-            let mut f = BufReader::with_capacity(1 << 20, std::fs::File::open(in_path).unwrap());
+            let resume_chunks = std::path::Path::new(&chunked_marker).exists();
+            if resume_chunks {
+                let mut idx = 0usize;
+                loop {
+                    let path = format!("{scratch_prefix}-{tag}chunk{idx}.bin");
+                    if !std::path::Path::new(&path).exists() { break; }
+                    chunk_files.push(path);
+                    idx += 1;
+                }
+                eprintln!("[retro-ext] sort {tag} resuming merge of {} chunks", chunk_files.len());
+            }
+            let mut f = BufReader::with_capacity(1 << 20, std::fs::File::open(if resume_chunks { "/dev/null" } else { in_path }).unwrap());
             let mut rec = [0u8; 16];
             let mut flush = |pairs: &mut Vec<(u64, u32)>, chunk_files: &mut Vec<String>| {
                 if pairs.is_empty() {
@@ -3940,6 +3999,9 @@ fn perpetual_dtm_filtered(
             drop(pairs);
             // Input fully chunked; delete to bound disk peak
             // (chunk files + merged output coexist).
+            if !resume_chunks {
+                std::fs::write(&chunked_marker, chunk_files.len().to_string()).unwrap();
+            }
             let _ = std::fs::remove_file(in_path);
             // K-way merge with a binary heap.
             let mut readers: Vec<BufReader<std::fs::File>> = chunk_files
@@ -3979,6 +4041,11 @@ fn perpetual_dtm_filtered(
             }
             out.write_all(&out_buf).unwrap();
             out.flush().unwrap();
+            {
+                let size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+                std::fs::write(&done_marker, size.to_string()).unwrap();
+                let _ = std::fs::remove_file(&chunked_marker);
+            }
             for p in &chunk_files {
                 let _ = std::fs::remove_file(p);
             }
@@ -3995,6 +4062,13 @@ fn perpetual_dtm_filtered(
             } else {
                 format!("{scratch_prefix}-hashid.bin")
             };
+            if !hashid_path.ends_with("-hashid.bin") {
+                // Batch generation hole-punched states.bin and the
+                // tail joins via the discovered file; the state
+                // bodies are never read again. Free them before
+                // the sort phases allocate tens of GB.
+                let _ = std::fs::remove_file(&states_path);
+            }
             if hashid_path.ends_with("-hashid.bin") {
                 let mut f = BufReader::with_capacity(
                     1 << 20,
@@ -4056,6 +4130,7 @@ fn perpetual_dtm_filtered(
                 w.write_all(&out).unwrap();
                 w.flush().unwrap();
             }
+            let _ = std::fs::remove_file(&succh_path);
             sort_pairs(scratch_prefix, "edge", &edge_raw, &edge_path);
             let _ = std::fs::remove_file(&edge_raw);
             // Merge join -> (pos, id) pairs, sort by pos.

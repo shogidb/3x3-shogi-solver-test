@@ -3938,6 +3938,9 @@ fn perpetual_dtm_filtered(
             }
             flush(&mut pairs, &mut chunk_files);
             drop(pairs);
+            // Input fully chunked; delete to bound disk peak
+            // (chunk files + merged output coexist).
+            let _ = std::fs::remove_file(in_path);
             // K-way merge with a binary heap.
             let mut readers: Vec<BufReader<std::fs::File>> = chunk_files
                 .iter()
@@ -4133,7 +4136,10 @@ fn perpetual_dtm_filtered(
         }
         // --- reverse edges ---
         {
-            let mut pred_off = vec![0u32; n + 1];
+            // pred_off counted directly in its mmap file: a RAM
+            // Vec<u32> is 5.2 GB at n=1.3B and would OOM.
+            let mut pred_off =
+                MmapVec::<u32>::new(std::path::Path::new(&predoff_path), n + 1);
             {
                 let mut f = std::fs::File::open(&succ_path).unwrap();
                 let mut buf = vec![0u8; 1 << 22];
@@ -4150,17 +4156,7 @@ fn perpetual_dtm_filtered(
             for i in 0..n {
                 pred_off[i + 1] += pred_off[i];
             }
-            {
-                let mut w = BufWriter::with_capacity(
-                    1 << 20,
-                    std::fs::File::create(&predoff_path).unwrap(),
-                );
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(pred_off.as_ptr() as *const u8, (n + 1) * 4)
-                };
-                w.write_all(bytes).unwrap();
-                w.flush().unwrap();
-            }
+            pred_off.drop_pages();
             drop(pred_off);
             // (target, source) pairs, sort by target.
             let pair_raw = format!("{scratch_prefix}-pair-raw.bin");
@@ -5418,7 +5414,7 @@ fn perpetual_dtm_filtered(
                         for part in roots.chunks(chunk) {
                             eprintln!("[retrograde] roots {}/{}", results.len(), roots.len() + ckpt_done.len());
                             let part_results = if std::env::var_os("SH33_PERP_RETRO_BATCH").is_some() {
-                                search.retrograde_batch(part, &format!("/home/hatch/workspace/projects/shogi-test-tb/retro-batch-{attacker}"))
+                                search.retrograde_batch(part, &std::env::var("SH33_RETRO_SCRATCH_PREFIX").unwrap_or_else(|_| format!("/home/hatch/workspace/projects/shogi-test-tb/retro-batch-{attacker}")))
                             } else if std::env::var_os("SH33_PERP_RETRO_PART").is_some() {
                                 search.retrograde_partitioned(part, &format!("/home/hatch/workspace/projects/shogi-test-tb/retro-part-{attacker}"))
                             } else if std::env::var_os("SH33_PERP_RETRO_COMPACT").is_some() {

@@ -516,7 +516,7 @@ fn ui_signature_lists_match_material_enumeration() {
         .map(|&m| material_to_str(m))
         .collect();
     all6.sort();
-    let deferred = ["RBSNLP", "RRGGNN"];
+    let deferred = ["RRGGNN"];
     let expected6: Vec<String> = all6
         .iter()
         .filter(|s| !deferred.contains(&s.as_str()))

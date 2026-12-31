@@ -3509,6 +3509,26 @@ fn perpetual_dtm_filtered(
                 if old_count != count {
                     let _ = std::fs::remove_file(discovered_path(old_count));
                 }
+                // Hole-punch processed states prefix: tail join
+                // uses the discovered file, not states.bin, and
+                // generation only reads from read_offset onward.
+                {
+                    use std::os::unix::io::AsRawFd;
+                    extern "C" {
+                        fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
+                    }
+                    let f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&states_path)
+                        .unwrap();
+                    let len = (read_offset / 4096 * 4096) as i64;
+                    if len > 0 {
+                        unsafe {
+                            // FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE
+                            fallocate(f.as_raw_fd(), 0x02 | 0x01, 0, len);
+                        }
+                    }
+                }
                 eprintln!(
                     "[retro-batch] processed {processed} discovered {count} edges {succ_count}"
                 );
@@ -3962,10 +3982,17 @@ fn perpetual_dtm_filtered(
         }
         // --- join successor hashes to ids ---
         {
-            // (hash, id) pairs from states file.
+            // Batch generation already maintains a sorted
+            // (hash,id) discovered file; use it directly so the
+            // processed states.bin prefix can be hole-punched.
+            let discovered_path = format!("{scratch_prefix}-discovered-{n}.bin");
             let hashid_raw = format!("{scratch_prefix}-hashid-raw.bin");
-            let hashid_path = format!("{scratch_prefix}-hashid.bin");
-            {
+            let hashid_path = if std::path::Path::new(&discovered_path).exists() {
+                discovered_path
+            } else {
+                format!("{scratch_prefix}-hashid.bin")
+            };
+            if hashid_path.ends_with("-hashid.bin") {
                 let mut f = BufReader::with_capacity(
                     1 << 20,
                     std::fs::File::open(&states_path).unwrap(),

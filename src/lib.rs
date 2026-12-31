@@ -4026,8 +4026,9 @@ fn perpetual_dtm_filtered(
                 w.write_all(&out).unwrap();
                 w.flush().unwrap();
             }
-            sort_pairs(scratch_prefix, "hashid", &hashid_raw, &hashid_path);
-            let _ = std::fs::remove_file(&hashid_raw);
+            if hashid_path.ends_with("-hashid.bin") {
+                sort_pairs(scratch_prefix, "hashid", &hashid_raw, &hashid_path);
+            }
             // (hash, edge pos) pairs from succh file.
             let edge_raw = format!("{scratch_prefix}-edge-raw.bin");
             let edge_path = format!("{scratch_prefix}-edge.bin");
@@ -5414,7 +5415,7 @@ fn perpetual_dtm_filtered(
                         for part in roots.chunks(chunk) {
                             eprintln!("[retrograde] roots {}/{}", results.len(), roots.len() + ckpt_done.len());
                             let part_results = if std::env::var_os("SH33_PERP_RETRO_BATCH").is_some() {
-                                search.retrograde_batch(part, &std::env::var("SH33_RETRO_SCRATCH_PREFIX").unwrap_or_else(|_| format!("/home/hatch/workspace/projects/shogi-test-tb/retro-batch-{attacker}")))
+                                search.retrograde_batch(part, &std::env::var("SH33_RETRO_SCRATCH_PREFIX").map(|p| format!("{p}-{attacker}")).unwrap_or_else(|_| format!("/home/hatch/workspace/projects/shogi-test-tb/retro-batch-{attacker}")))
                             } else if std::env::var_os("SH33_PERP_RETRO_PART").is_some() {
                                 search.retrograde_partitioned(part, &format!("/home/hatch/workspace/projects/shogi-test-tb/retro-part-{attacker}"))
                             } else if std::env::var_os("SH33_PERP_RETRO_COMPACT").is_some() {

@@ -3185,11 +3185,13 @@ fn perpetual_dtm_filtered(
             // intern table is rebuilt by hashing the states file,
             // and per-state arrays are reloaded, so an OOM/VM
             // restart resumes generation instead of redoing it.
-            let init_slots: usize = std::env::var("SH33_RETRO_SLOTS")
+            // Packed intern table (see below): power-of-two size.
+            let mut init_slots: usize = std::env::var("SH33_RETRO_SLOTS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|&v: &usize| v >= 1 << 20)
-                .unwrap_or(1 << 20);
+                .unwrap_or(1 << 20)
+                .next_power_of_two();
             let slots_ready_path = format!("{scratch_prefix}-slots-ready");
             let mut count = 0usize;
             let mut root_ids: Vec<(usize, u32)> = Vec::new();
@@ -3222,11 +3224,33 @@ fn perpetual_dtm_filtered(
             // In-RAM intern table: mmap version thrashed page
             // cache (CPU ~8%, never reached processed 5M on
             // resume), while RAM reached processed 160M in
-            // ~12 min; its OOM was grow-doubling at 85% load,
-            // now 97% so 268M slots hold ~260M states with no
-            // grow. Rebuilt from the states file on resume.
-            let mut slots: Vec<u64> = vec![0; init_slots];
-            let mut slot_ids: Vec<u32> = vec![0; init_slots];
+            // ~12 min. Entries are packed into one u64: the
+            // state hash with its low id_bits replaced by the
+            // state id (id < slots, load capped at 97%, so id
+            // never equals the all-ones empty sentinel). The
+            // slot index is the hash's low id_bits, so index
+            // plus stored fingerprint distinguish ~64 bits,
+            // same order as the hash64 intern used before.
+            // This halved the table vs separate hash+id arrays
+            // (486M slots x 12 B = 5.84 GB sat at the 6 GiB
+            // cgroup limit and OOM-killed RRGGNN generation
+            // every few minutes, 2026-12-31; 2^29 slots x 8 B
+            // = 4.30 GB). Rebuilt from the states file on
+            // resume; skipped entirely if generation already
+            // finished (processed == count in the manifest).
+            let gen_done = resume
+                .as_ref()
+                .map_or(false, |&(p, c, ..)| p == c);
+            if let Some((_, c0, ..)) = resume {
+                while c0 * 100 > init_slots * 97 {
+                    init_slots *= 2;
+                }
+            }
+            let mut slots: Vec<u64> = if gen_done {
+                Vec::new()
+            } else {
+                vec![u64::MAX; init_slots]
+            };
             let (mut states_writer, mut succ_writer, mut arrays_writer);
             if let Some((p0, c0, sc0, sl0, ro0, rids)) = resume {
                 processed = p0;
@@ -3247,8 +3271,13 @@ fn perpetual_dtm_filtered(
                         .set_len(len)
                         .expect("scratch truncate");
                 }
-                // Rebuild intern table from states file.
-                {
+                // Rebuild intern table from states file
+                // (pre-sized above so it never grows here;
+                // skipped when generation already finished).
+                if !gen_done {
+                    let id_bits = slots.len().trailing_zeros();
+                    let id_mask = (1u64 << id_bits) - 1;
+                    let slot_mask = slots.len() - 1;
                     let mut f = std::io::BufReader::with_capacity(
                         1 << 20,
                         std::fs::File::open(&states_path).expect("states rebuild"),
@@ -3265,30 +3294,12 @@ fn perpetual_dtm_filtered(
                             )
                         };
                         f.read_exact(bytes).unwrap();
-                        if (id + 1) * 100 > slots.len() * 97 {
-                            let mut new_slots = vec![0u64; slots.len() * 3 / 2];
-                            let mut new_ids = vec![0u32; slots.len() * 3 / 2];
-                            for (i, &h) in slots.iter().enumerate() {
-                                if h == 0 { continue; }
-                                let mut slot = ((h as u128 * new_slots.len() as u128) >> 64) as usize;
-                                while new_slots[slot] != 0 {
-                                    slot += 1;
-                                    if slot == new_slots.len() { slot = 0; }
-                                }
-                                new_slots[slot] = h;
-                                new_ids[slot] = slot_ids[i];
-                            }
-                            slots = new_slots;
-                            slot_ids = new_ids;
+                        let h = Memo::hash(&state);
+                        let mut slot = (h as usize) & slot_mask;
+                        while slots[slot] != u64::MAX {
+                            slot = (slot + 1) & slot_mask;
                         }
-                        let h = Memo::hash(&state) | 1;
-                        let mut slot = ((h as u128 * slots.len() as u128) >> 64) as usize;
-                        while slots[slot] != 0 && slots[slot] != h {
-                            slot += 1;
-                            if slot == slots.len() { slot = 0; }
-                        }
-                        slots[slot] = h;
-                        slot_ids[slot] = id as u32;
+                        slots[slot] = (h & !id_mask) | id as u64;
                     }
                 }
                 // Reload turn bits only; term/succ_off stay on
@@ -3344,28 +3355,55 @@ fn perpetual_dtm_filtered(
                 ($state:expr) => {{
                     let state: &[u32] = $state;
                     if (count + 1) * 100 > slots.len() * 97 {
-                        let mut new_slots = vec![0u64; slots.len() * 3 / 2];
-                        let mut new_ids = vec![0u32; slots.len() * 3 / 2];
-                        for (i, &h) in slots.iter().enumerate() {
-                            if h == 0 { continue; }
-                            let mut slot = ((h as u128 * new_slots.len() as u128) >> 64) as usize;
-                            while new_slots[slot] != 0 {
-                                slot += 1;
-                                if slot == new_slots.len() { slot = 0; }
+                        // Grow by doubling. Packed entries do
+                        // not retain the hash's low bits, so the
+                        // new table is rebuilt exactly from the
+                        // states file (ids are file order).
+                        eprintln!(
+                            "[retro-compact] intern grow {} -> {} slots at count {count}",
+                            slots.len(),
+                            slots.len() * 2
+                        );
+                        states_writer.flush().unwrap();
+                        let mut new_slots = vec![u64::MAX; slots.len() * 2];
+                        let id_bits = new_slots.len().trailing_zeros();
+                        let id_mask = (1u64 << id_bits) - 1;
+                        let slot_mask = new_slots.len() - 1;
+                        let mut f = std::io::BufReader::with_capacity(
+                            1 << 20,
+                            std::fs::File::open(&states_path).expect("states grow"),
+                        );
+                        let mut buf4 = [0u8; 4];
+                        for id in 0..count {
+                            f.read_exact(&mut buf4).unwrap();
+                            let len = u32::from_le_bytes(buf4) as usize;
+                            let mut st = vec![0u32; len];
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    st.as_mut_ptr() as *mut u8,
+                                    len * 4,
+                                )
+                            };
+                            f.read_exact(bytes).unwrap();
+                            let h = Memo::hash(&st);
+                            let mut slot = (h as usize) & slot_mask;
+                            while new_slots[slot] != u64::MAX {
+                                slot = (slot + 1) & slot_mask;
                             }
-                            new_slots[slot] = h;
-                            new_ids[slot] = slot_ids[i];
+                            new_slots[slot] = (h & !id_mask) | id as u64;
                         }
                         slots = new_slots;
-                        slot_ids = new_ids;
                     }
-                    let h = Memo::hash(state) | 1;
-                    let mut slot = ((h as u128 * slots.len() as u128) >> 64) as usize;
+                    let id_bits = slots.len().trailing_zeros();
+                    let id_mask = (1u64 << id_bits) - 1;
+                    let slot_mask = slots.len() - 1;
+                    let h = Memo::hash(state);
+                    let mut slot = (h as usize) & slot_mask;
                     loop {
-                        if slots[slot] == 0 {
+                        let e = slots[slot];
+                        if e == u64::MAX {
                             let id = count as u32;
-                            slots[slot] = h;
-                            slot_ids[slot] = id;
+                            slots[slot] = (h & !id_mask) | id as u64;
                             count += 1;
                             states_writer.write_all(&(state.len() as u32).to_le_bytes()).unwrap();
                             let bytes = unsafe { std::slice::from_raw_parts(state.as_ptr() as *const u8, state.len() * 4) };
@@ -3373,9 +3411,10 @@ fn perpetual_dtm_filtered(
                             states_len += 4 + state.len() as u64 * 4;
                             break id;
                         }
-                        if slots[slot] == h { break slot_ids[slot]; }
-                        slot += 1;
-                        if slot == slots.len() { slot = 0; }
+                        if (e & !id_mask) == (h & !id_mask) {
+                            break (e & id_mask) as u32;
+                        }
+                        slot = (slot + 1) & slot_mask;
                     }
                 }};
             }
@@ -3458,7 +3497,6 @@ fn perpetual_dtm_filtered(
             drop(succ_writer);
             drop(arrays_writer);
             drop(slots);
-            drop(slot_ids);
             // Load per-state arrays now that intern table is gone.
             {
                 let mut f = std::io::BufReader::with_capacity(

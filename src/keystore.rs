@@ -179,6 +179,21 @@ impl<T: Copy> MmapVec<T> {
         assert!(ptr as isize != -1, "mmap failed");
         MmapVec { ptr: ptr as *mut T, len }
     }
+    /// Drop resident pages (file contents kept; next access
+    /// re-reads from disk). Bounds page-cache/RSS pressure when
+    /// many large tables are cycled through.
+    pub(crate) fn drop_pages(&self) {
+        extern "C" {
+            fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+        }
+        unsafe {
+            madvise(
+                self.ptr as *mut u8,
+                self.len * std::mem::size_of::<T>(),
+                4, // MADV_DONTNEED
+            );
+        }
+    }
     pub(crate) fn len(&self) -> usize {
         self.len
     }

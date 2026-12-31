@@ -72,8 +72,8 @@ distance to the end in plies, descending. Filter by signature
 <ul class="hardest-list" id="hardest-list-6"></ul></details>
 <details class="about"><summary>About</summary>
 <p>Exact results by retrograde analysis for every position (board plus
-hands) of every 4-piece and 5-piece material signature
-(196 + 402 signatures; 6-piece results below): outcome,
+hands) of every 4-piece, 5-piece and 6-piece material signature
+(196 + 402 + 729 = 1327 signatures): outcome,
 distance to the end of the game in plies, and optimal moves.
 Continuous-check repetition is an illegal move: if a move would
 complete it given the play history, it is shown as illegal and cannot
@@ -97,9 +97,8 @@ single 1 GB GitHub Pages site. They are temporarily hosted on seven
 shard Pages sites (<code>3x3-shogi-test-01</code> ..
 <code>-07</code>, release assets bundled same-origin) and fetched
 cross-origin per signature; a permanent distribution method will
-replace this. The hardest list above uses exact DTM for all 729
-converted signatures.</p>
-<h2>Sweep results so far</h2>
+replace this. The hardest list above uses exact DTM for all 729 signatures.</p>
+<h2>Sweep results</h2>
 <p>Strong solving by material signature (multiset of non-king pieces,
 within real shogi piece caps), canonical positions under the symmetry
 group. The SSPP (silver+pawn) subspace above has max distance to mate
@@ -112,8 +111,10 @@ exact distance to the end reaches 67 plies (BGSP, see hardest list).</li>
 2,049,352,625 canonical positions, max mate DTM 94 plies (SSSPP);
 exact distance to the end reaches 101 plies (RRGPP, see hardest list).</li>
 <li>6 pieces: <strong>729/729 signatures solved</strong>,
-22,528,366,025 canonical positions, max mate DTM 121 plies (SSNNLP;
-exact continuous-check DTM conversion in progress).</li>
+22,528,366,025 canonical positions, max mate DTM 121 plies (SSNNLP);
+exact distance to the end reaches 143 plies (GSNPPP, see hardest list).
+The last signature, RRGGNN, has max exact DTM 76 plies and hardest
+sente-to-move win 75 plies.</li>
 </ul>
 <p>Per-signature results are in the repository
 (<code>results/all-4piece.log</code>, <code>results/all-5piece.log</code>,

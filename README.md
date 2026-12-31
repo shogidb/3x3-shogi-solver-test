@@ -190,7 +190,7 @@ cargo test --release
   mirror-min). Equivalence with the full solve is tested exhaustively
   on several signatures.
 
-## Results so far
+## Results
 
 Release build, shared 1.5-CPU VM (times vary with load):
 
@@ -245,19 +245,20 @@ successor closure and legality, canonical-vs-full solve equivalence,
 enumeration completeness against an independent brute-force enumerator,
 and tablebase save/load round-trips.
 
-## Next stages
+## Completion status
 
-- Redo sizes ≤ 5 within the real caps (196 + 402 signatures; the
-  recorded logs cover only the max-two-of-a-kind subsets, 161 + 98,
-  and serve as validation ground truth). Estimated from measured
-  rates: a few minutes for size 4, roughly an hour for size 5 on
-  this VM; tablebases ~0.38 B/position xz-compressed go to GitHub
-  Releases per signature while they fit.
-- Size 6 (729 signatures) is the stretch goal: canonical positions
-  grow ~10× per added piece, so the largest signature may reach
-  ~150M positions / ~7 GB RAM with the current layout — borderline
-  on this VM. Predecessor generation or a minimal-perfect-hash index
-  (dropping stored keys) are the next steps if needed.
-- `all <size> <log>` resumes from a results log, so long runs
-  checkpoint per signature. `build-compact` writes a v3 tablebase;
-  `probe` reads one back.
+Strong solving including exact continuous-check DTM is complete for
+all 4-piece (196), 5-piece (402) and 6-piece (729) signatures:
+1327 signatures in total, browsable on GitHub Pages above.
+
+- 4 pieces: 196/196, 128,783,909 canonical positions, max mate DTM
+  62 plies (SSSP); exact distance to the end reaches 67 plies (BGSP).
+- 5 pieces: 402/402, 2,049,352,625 canonical positions, max mate DTM
+  94 plies (SSSPP); exact distance to the end reaches 101 plies (RRGPP).
+- 6 pieces: 729/729, 22,528,366,025 canonical positions, max mate DTM
+  121 plies (SSNNLP); exact distance to the end reaches 143 plies
+  (GSNPPP). The last signature, RRGGNN, has max exact DTM 76 plies
+  and hardest sente-to-move win 75 plies.
+
+`all <size> <log>` resumes from a results log, so long runs checkpoint
+per signature. `build-compact` writes a tablebase; `probe` reads one back.

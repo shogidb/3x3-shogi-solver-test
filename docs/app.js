@@ -527,7 +527,7 @@ if (typeof document !== "undefined") {
     const sig = signatureOf(current);
     if (loadError) showBanner("tablebase load failed: " + loadError, true);
     else if (!AVAILABLE.has(sig))
-      showBanner(`signature ${sig || "(none)"} is not available in this UI yet (all 4- and 5-piece and most 6-piece signatures are; see About below)`, false);
+      showBanner(`signature ${sig || "(none)"} is not available in this UI yet (all 4-, 5- and 6-piece signatures are; see About below)`, false);
     else showBanner(null, false);
     const board = $("board");
     board.innerHTML = "";

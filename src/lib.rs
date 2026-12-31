@@ -3184,23 +3184,86 @@ fn perpetual_dtm_filtered(
             scratch_prefix: &str,
         ) -> Vec<(usize, i32)> {
             use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-            const BATCH: usize = 20_000_000;
+            let batch_states: usize = std::env::var("SH33_RETRO_BATCH_STATES")
+                .ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0)
+                .unwrap_or(20_000_000);
+            // Arena cap in u32 elements (~2.6 GB): state length
+            // grows with history depth, so a state-count batch
+            // alone does not bound RAM (RRGGNN avg ~31 u32/state
+            // => 20M states is already a 2.5 GB arena). A batch
+            // stops early at this cap; merge IO per state rises
+            // only when states actually get longer.
+            const ARENA_CAP: usize = 650_000_000;
             let states_path = format!("{scratch_prefix}-states.bin");
             let succh_path = format!("{scratch_prefix}-succh.bin");
             let arrays_path = format!("{scratch_prefix}-arrays.bin");
             let manifest_path = format!("{scratch_prefix}-manifest.txt");
             let discovered_path = |c: usize| format!("{scratch_prefix}-discovered-{c}.bin");
+            // Root-set identity for the tail results file: if a
+            // previous run finished the attractor and wrote
+            // results but died before the caller checkpointed
+            // them, return them instead of regenerating.
+            let root_hash = {
+                let mut h: u64 = 0xcbf29ce484222325;
+                // Values depend on the round's mate terminals
+                // (filtered rounds shorten them), not only on
+                // the root set: bind results to mate_dtm too,
+                // or a later round would reuse stale values.
+                h ^= self.attacker as u64;
+                h = h.wrapping_mul(0x100000001b3);
+                if let Some(md) = self.mate_dtm {
+                    for &v in md {
+                        h ^= v as u16 as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                }
+                for (i, state) in roots {
+                    for w in std::iter::once(*i as u64).chain(state.iter().map(|&x| x as u64)) {
+                        h ^= w;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                }
+                h
+            };
+            if let Ok(text) = std::fs::read_to_string(format!("{scratch_prefix}-results.txt")) {
+                let mut lines = text.lines();
+                if lines.next().and_then(|l| l.parse::<u64>().ok()) == Some(root_hash) {
+                    let map: std::collections::HashMap<usize, i32> = lines
+                        .filter_map(|l| {
+                            let (a, b) = l.split_once(' ')?;
+                            Some((a.parse().ok()?, b.parse().ok()?))
+                        })
+                        .collect();
+                    if roots.iter().all(|(i, _)| map.contains_key(i)) {
+                        eprintln!("[retro-batch] returning persisted tail results");
+                        return roots.iter().map(|(i, _)| (*i, map[i])).collect();
+                    }
+                }
+            }
             let mut count = 0usize;
             let mut processed = 0usize;
-            let mut succ_count: u32 = 0;
+            let mut succ_count: u64 = 0;
             let mut states_len: u64 = 0;
             let mut read_offset: u64 = 0;
             let mut root_ids: Vec<(usize, u32)> = Vec::new();
+            // LSM discovered set: a base sorted file plus up to
+            // 7 pending sorted runs (one per batch). Rewriting
+            // the whole discovered file every batch was quadratic
+            // IO (35 GB/batch at n=1.1B, iowait ~50%); now a
+            // batch writes only its new run (~0.5 GB) and reads
+            // base+pending, compacting every 8th batch. Sidecar
+            // manifest (written before the main manifest; only
+            // honoured when processed/count match it) records
+            // base_count and pending runs.
+            let sidecar_path = format!("{scratch_prefix}-pending.txt");
+            let pending_path = |start: usize| format!("{scratch_prefix}-pending-{start}.bin");
+            let mut base_count = 0usize;
+            let mut pending: Vec<(usize, usize)> = Vec::new(); // (start_id, len)
             let resume = std::fs::read_to_string(&manifest_path).ok().and_then(|text| {
                 let mut it = text.split_whitespace();
                 let processed: usize = it.next()?.parse().ok()?;
                 let count: usize = it.next()?.parse().ok()?;
-                let succ_count: u32 = it.next()?.parse().ok()?;
+                let succ_count: u64 = it.next()?.parse().ok()?;
                 let states_len: u64 = it.next()?.parse().ok()?;
                 let read_offset: u64 = it.next()?.parse().ok()?;
                 let mut root_ids = Vec::new();
@@ -3229,23 +3292,68 @@ fn perpetual_dtm_filtered(
                 // length. A shorter file means lost dirty pages
                 // (VM crash); set_len would silently zero-extend
                 // and corrupt the graph, so fail loudly instead.
+                // Tail phase deletes generation inputs as it
+                // goes; if it had started (marker present) a
+                // kill there must resume into the tail, not
+                // panic here demanding deleted files.
+                let in_tail = processed == count
+                    && std::path::Path::new(&format!("{scratch_prefix}-tail.marker")).exists();
+                if let Ok(text) = std::fs::read_to_string(&sidecar_path) {
+                    let mut it = text.split_whitespace();
+                    let sp: Option<usize> = it.next().and_then(|t| t.parse().ok());
+                    let sc: Option<usize> = it.next().and_then(|t| t.parse().ok());
+                    if sp == Some(processed) && sc == Some(count) {
+                        if let Some(bc) = it.next().and_then(|t| t.parse::<usize>().ok()) {
+                            let runs: Vec<(usize, usize)> = it
+                                .filter_map(|tok| {
+                                    let (a, b) = tok.split_once(':')?;
+                                    Some((a.parse().ok()?, b.parse().ok()?))
+                                })
+                                .collect();
+                            if bc + runs.iter().map(|r| r.1).sum::<usize>() == count {
+                                base_count = bc;
+                                pending = runs;
+                            }
+                        }
+                    }
+                }
+                if pending.is_empty() {
+                    base_count = count;
+                }
                 for (path, len) in [
                     (&states_path, states_len),
-                    (&succh_path, succ_count as u64 * 8),
+                    (&succh_path, succ_count * 8),
                     (&arrays_path, processed as u64 * 8),
-                    (&discovered_path(count), count as u64 * 16),
+                    (&discovered_path(base_count), base_count as u64 * 16),
                 ] {
+                    if in_tail && path != &arrays_path {
+                        continue;
+                    }
                     let actual = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
                     assert!(
                         actual >= len,
                         "retro-batch scratch {path} is {actual} bytes, manifest needs {len}; refusing to zero-extend (lost writes?)"
                     );
                 }
+                if !in_tail {
+                    for &(start, len) in &pending {
+                        let path = pending_path(start);
+                        let actual = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        assert!(
+                            actual >= len as u64 * 16,
+                            "retro-batch pending {path} is {actual} bytes, needs {}",
+                            len as u64 * 16
+                        );
+                    }
+                }
                 for (path, len) in [
                     (&states_path, states_len),
-                    (&succh_path, succ_count as u64 * 8),
+                    (&succh_path, succ_count * 8),
                     (&arrays_path, processed as u64 * 8),
                 ] {
+                    if in_tail && path != &arrays_path {
+                        continue;
+                    }
                     std::fs::OpenOptions::new()
                         .write(true)
                         .open(path)
@@ -3258,15 +3366,15 @@ fn perpetual_dtm_filtered(
                 );
                 states_writer = BufWriter::with_capacity(
                     1 << 20,
-                    std::fs::OpenOptions::new().append(true).open(&states_path).unwrap(),
+                    std::fs::OpenOptions::new().create(true).append(true).open(&states_path).unwrap(),
                 );
                 succh_writer = BufWriter::with_capacity(
                     1 << 20,
-                    std::fs::OpenOptions::new().append(true).open(&succh_path).unwrap(),
+                    std::fs::OpenOptions::new().create(true).append(true).open(&succh_path).unwrap(),
                 );
                 arrays_writer = BufWriter::with_capacity(
                     1 << 20,
-                    std::fs::OpenOptions::new().append(true).open(&arrays_path).unwrap(),
+                    std::fs::OpenOptions::new().create(true).append(true).open(&arrays_path).unwrap(),
                 );
             } else {
                 states_writer = BufWriter::with_capacity(
@@ -3313,6 +3421,7 @@ fn perpetual_dtm_filtered(
                     root_ids.push((roots[tag].0, id));
                 }
                 root_ids.sort_unstable();
+                base_count = count;
                 states_writer.flush().unwrap();
                 {
                     let mut w = BufWriter::with_capacity(
@@ -3337,7 +3446,7 @@ fn perpetual_dtm_filtered(
                 std::fs::rename(&tmp, &manifest_path).unwrap();
             }
             while processed < count {
-                let batch_n = BATCH.min(count - processed);
+                let mut batch_n = batch_states.min(count - processed);
                 // Load batch states into RAM arena.
                 states_writer.flush().unwrap();
                 let mut arena: Vec<u32> = Vec::new();
@@ -3349,9 +3458,16 @@ fn perpetual_dtm_filtered(
                     );
                     f.seek(SeekFrom::Start(read_offset)).unwrap();
                     let mut buf4 = [0u8; 4];
+                    let mut loaded = 0usize;
                     for _ in 0..batch_n {
                         f.read_exact(&mut buf4).unwrap();
                         let len = u32::from_le_bytes(buf4) as usize;
+                        if loaded > 0 && arena.len() + len > ARENA_CAP {
+                            // Rewind: this state starts next batch.
+                            f.seek(SeekFrom::Current(-4)).unwrap();
+                            break;
+                        }
+                        loaded += 1;
                         read_offset += 4 + len as u64 * 4;
                         offsets.push(arena.len() as u32);
                         let start = arena.len();
@@ -3365,10 +3481,11 @@ fn perpetual_dtm_filtered(
                         f.read_exact(bytes).unwrap();
                     }
                     offsets.push(arena.len() as u32);
+                    batch_n = loaded;
                 }
                 // Generate transitions; collect successor records
                 // (hash, batch_src<<4 | successor ordinal).
-                let mut records: Vec<(u64, u32)> = Vec::new();
+                let mut records: Vec<(u64, u32)> = Vec::with_capacity(batch_n * 2);
                 for src in 0..batch_n {
                     let state = &arena[offsets[src] as usize..offsets[src + 1] as usize];
                     let pos = self.positions[state[0] as usize];
@@ -3395,7 +3512,13 @@ fn perpetual_dtm_filtered(
                     let mut rec = [0u8; 8];
                     rec[0..2].copy_from_slice(&t.to_le_bytes());
                     rec[2] = (pos.turn == self.attacker) as u8;
-                    rec[4..8].copy_from_slice(&succ_count.to_le_bytes());
+                    // arrays.bin succ_end is 40-bit: low u32 in
+                    // rec[4..8], high byte in the former pad
+                    // rec[3] (zero in old files, so old scratch
+                    // reads back identically). Edges bound 2^40.
+                    assert!(succ_count < (1u64 << 40), "edges exceed succ_end40");
+                    rec[3] = (succ_count >> 32) as u8;
+                    rec[4..8].copy_from_slice(&(succ_count as u32).to_le_bytes());
                     arrays_writer.write_all(&rec).unwrap();
                 }
                 succh_writer.flush().unwrap();
@@ -3404,81 +3527,100 @@ fn perpetual_dtm_filtered(
                 // Sort + dedup successor hashes.
                 records.sort_unstable();
                 records.dedup_by(|a, b| a.0 == b.0);
-                // Merge against discovered file, writing the new
-                // discovered file; collect new records.
+                // Merge records against base + pending runs.
+                // Compact (rewrite base) every 8th batch;
+                // otherwise write only this batch's new run.
                 let old_count = count;
-                let mut new_records: Vec<(u64, u32)> = Vec::new();
+                let mut new_records: Vec<u32> = Vec::new();
+                let compact = pending.len() >= 7;
+                let old_base = base_count;
+                let old_pending = pending.clone();
                 {
-                    let mut df = BufReader::with_capacity(
-                        1 << 20,
-                        std::fs::File::open(discovered_path(old_count)).unwrap(),
-                    );
-                    // Peekable discovered stream.
-                    let mut drec = [0u8; 16];
-                    let mut dcur: Option<(u64, u32)> = match df.read_exact(&mut drec) {
-                        Ok(()) => Some((
-                            u64::from_le_bytes(drec[0..8].try_into().unwrap()),
-                            u32::from_le_bytes(drec[8..12].try_into().unwrap()),
-                        )),
-                        Err(_) => None,
+                    struct Stream {
+                        r: BufReader<std::fs::File>,
+                        cur: Option<(u64, u32)>,
+                    }
+                    impl Stream {
+                        fn open(path: String) -> Self {
+                            let mut r = BufReader::with_capacity(
+                                1 << 23,
+                                std::fs::File::open(path).unwrap(),
+                            );
+                            let cur = Self::next(&mut r);
+                            Stream { r, cur }
+                        }
+                        fn next(r: &mut BufReader<std::fs::File>) -> Option<(u64, u32)> {
+                            use std::io::Read as _;
+                            let mut rec = [0u8; 16];
+                            r.read_exact(&mut rec).ok().map(|()| {
+                                (
+                                    u64::from_le_bytes(rec[0..8].try_into().unwrap()),
+                                    u32::from_le_bytes(rec[8..12].try_into().unwrap()),
+                                )
+                            })
+                        }
+                        fn advance(&mut self) {
+                            self.cur = Self::next(&mut self.r);
+                        }
+                    }
+                    let mut streams: Vec<Stream> = Vec::new();
+                    streams.push(Stream::open(discovered_path(base_count)));
+                    for &(start, _) in &pending {
+                        streams.push(Stream::open(pending_path(start)));
+                    }
+                    let tmp_path = format!("{scratch_prefix}-discovered-tmp.bin");
+                    let out_path = if compact {
+                        tmp_path.clone()
+                    } else {
+                        pending_path(old_count)
                     };
-                    // First pass: identify new hashes (need count
-                    // for the versioned filename before writing).
+                    let mut w = BufWriter::with_capacity(
+                        1 << 23,
+                        std::fs::File::create(&out_path).unwrap(),
+                    );
+                    let mut out = Vec::with_capacity(1 << 23);
                     let mut ri = 0usize;
                     let mut dseen = 0usize;
-                    // We must stream discovered once; collect new
-                    // records and also write merged output to a
-                    // temp file, renamed once new count is known.
-                    let tmp_path = format!("{scratch_prefix}-discovered-tmp.bin");
-                    let mut w = BufWriter::with_capacity(
-                        1 << 20,
-                        std::fs::File::create(&tmp_path).unwrap(),
-                    );
-                    let mut out = Vec::with_capacity(1 << 20);
-                    let mut write_pair = |out: &mut Vec<u8>,
-                                          w: &mut BufWriter<std::fs::File>,
-                                          h: u64,
-                                          id: u32| {
-                        out.extend_from_slice(&h.to_le_bytes());
-                        out.extend_from_slice(&id.to_le_bytes());
-                        out.extend_from_slice(&0u32.to_le_bytes());
-                        if out.len() >= (1 << 20) {
-                            w.write_all(out).unwrap();
-                            out.clear();
+                    loop {
+                        let stream_min = streams.iter().filter_map(|st| st.cur.map(|c| c.0)).min();
+                        let rec_hash = records.get(ri).map(|r| r.0);
+                        let next_hash = match (stream_min, rec_hash) {
+                            (None, None) => break,
+                            (Some(a), None) => a,
+                            (None, Some(b)) => b,
+                            (Some(a), Some(b)) => a.min(b),
+                        };
+                        let mut existing_id: Option<u32> = None;
+                        for st in streams.iter_mut() {
+                            if st.cur.map(|c| c.0) == Some(next_hash) {
+                                existing_id = Some(st.cur.unwrap().1);
+                                dseen += 1;
+                                st.advance();
+                            }
                         }
-                    };
-                    while ri < records.len() || dcur.is_some() {
-                        match dcur {
-                            Some((dh, did)) if ri >= records.len() || dh < records[ri].0 => {
-                                write_pair(&mut out, &mut w, dh, did);
-                                dseen += 1;
-                                dcur = match df.read_exact(&mut drec) {
-                                    Ok(()) => Some((
-                                        u64::from_le_bytes(drec[0..8].try_into().unwrap()),
-                                        u32::from_le_bytes(drec[8..12].try_into().unwrap()),
-                                    )),
-                                    Err(_) => None,
-                                };
+                        if rec_hash == Some(next_hash) {
+                            let packed = records[ri].1;
+                            ri += 1;
+                            if existing_id.is_none() {
+                                let id = u32::try_from(old_count + new_records.len())
+                                    .expect("discovered states exceed u32 id format");
+                                out.extend_from_slice(&next_hash.to_le_bytes());
+                                out.extend_from_slice(&id.to_le_bytes());
+                                out.extend_from_slice(&0u32.to_le_bytes());
+                                new_records.push(packed);
+                            } else if compact {
+                                out.extend_from_slice(&next_hash.to_le_bytes());
+                                out.extend_from_slice(&existing_id.unwrap().to_le_bytes());
+                                out.extend_from_slice(&0u32.to_le_bytes());
                             }
-                            Some((dh, did)) if dh == records[ri].0 => {
-                                write_pair(&mut out, &mut w, dh, did);
-                                dseen += 1;
-                                ri += 1;
-                                dcur = match df.read_exact(&mut drec) {
-                                    Ok(()) => Some((
-                                        u64::from_le_bytes(drec[0..8].try_into().unwrap()),
-                                        u32::from_le_bytes(drec[8..12].try_into().unwrap()),
-                                    )),
-                                    Err(_) => None,
-                                };
-                            }
-                            _ => {
-                                let (h, packed) = records[ri];
-                                ri += 1;
-                                let id = (old_count + new_records.len()) as u32;
-                                write_pair(&mut out, &mut w, h, id);
-                                new_records.push((h, packed));
-                            }
+                        } else if compact {
+                            out.extend_from_slice(&next_hash.to_le_bytes());
+                            out.extend_from_slice(&existing_id.unwrap().to_le_bytes());
+                            out.extend_from_slice(&0u32.to_le_bytes());
+                        }
+                        if out.len() >= (1 << 23) {
+                            w.write_all(&out).unwrap();
+                            out.clear();
                         }
                     }
                     assert_eq!(dseen, old_count);
@@ -3487,11 +3629,17 @@ fn perpetual_dtm_filtered(
                     w.get_ref().sync_data().unwrap();
                     drop(w);
                     count = old_count + new_records.len();
-                    std::fs::rename(&tmp_path, discovered_path(count)).unwrap();
+                    if compact {
+                        std::fs::rename(&tmp_path, discovered_path(count)).unwrap();
+                        base_count = count;
+                        pending.clear();
+                    } else if !new_records.is_empty() {
+                        pending.push((old_count, new_records.len()));
+                    }
                 }
                 drop(records);
                 // Append new states, regenerated from batch source.
-                for &(_, packed) in &new_records {
+                for &packed in &new_records {
                     let src = (packed >> 4) as usize;
                     let ord = (packed & 15) as usize;
                     let state = &arena[offsets[src] as usize..offsets[src + 1] as usize];
@@ -3521,7 +3669,21 @@ fn perpetual_dtm_filtered(
                 states_writer.get_ref().sync_data().unwrap();
                 succh_writer.get_ref().sync_data().unwrap();
                 arrays_writer.get_ref().sync_data().unwrap();
-                // Manifest after discovered + states are durable.
+                // Sidecar first (honoured only when it matches
+                // the main manifest), then main manifest.
+                {
+                    let mut text = format!("{processed} {count} {base_count}");
+                    for (start, len) in &pending {
+                        text.push_str(&format!(" {start}:{len}"));
+                    }
+                    let tmp = format!("{sidecar_path}.tmp");
+                    {
+                        let mut f = std::fs::File::create(&tmp).unwrap();
+                        f.write_all(text.as_bytes()).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                    std::fs::rename(&tmp, &sidecar_path).unwrap();
+                }
                 {
                     let mut text =
                         format!("{processed} {count} {succ_count} {states_len} {read_offset}");
@@ -3539,8 +3701,13 @@ fn perpetual_dtm_filtered(
                         if let Ok(d) = std::fs::File::open(dir) { let _ = d.sync_all(); }
                     }
                 }
-                if old_count != count {
-                    let _ = std::fs::remove_file(discovered_path(old_count));
+                if compact {
+                    if old_base != count {
+                        let _ = std::fs::remove_file(discovered_path(old_base));
+                    }
+                    for (start, _) in &old_pending {
+                        let _ = std::fs::remove_file(pending_path(*start));
+                    }
                 }
                 // Hole-punch processed states prefix: tail join
                 // uses the discovered file, not states.bin, and
@@ -3566,10 +3733,86 @@ fn perpetual_dtm_filtered(
                     "[retro-batch] processed {processed} discovered {count} edges {succ_count}"
                 );
             }
+            // Final compaction: tail join expects one sorted
+            // discovered-{count} file.
+            if !pending.is_empty() {
+                let tmp_path = format!("{scratch_prefix}-discovered-tmp.bin");
+                {
+                    let mut streams: Vec<(BufReader<std::fs::File>, Option<(u64, u32)>)> = Vec::new();
+                    let mut open_stream = |path: String| {
+                        let mut r = BufReader::with_capacity(
+                            1 << 23,
+                            std::fs::File::open(path).unwrap(),
+                        );
+                        let mut rec = [0u8; 16];
+                        let cur = r.read_exact(&mut rec).ok().map(|()| {
+                            (
+                                u64::from_le_bytes(rec[0..8].try_into().unwrap()),
+                                u32::from_le_bytes(rec[8..12].try_into().unwrap()),
+                            )
+                        });
+                        (r, cur)
+                    };
+                    streams.push(open_stream(discovered_path(base_count)));
+                    for &(start, _) in &pending {
+                        streams.push(open_stream(pending_path(start)));
+                    }
+                    let mut w = BufWriter::with_capacity(
+                        1 << 23,
+                        std::fs::File::create(&tmp_path).unwrap(),
+                    );
+                    let mut out = Vec::with_capacity(1 << 23);
+                    let mut seen = 0usize;
+                    loop {
+                        let next_hash = streams.iter().filter_map(|st| st.1.map(|c| c.0)).min();
+                        let Some(next_hash) = next_hash else { break };
+                        for st in streams.iter_mut() {
+                            if st.1.map(|c| c.0) == Some(next_hash) {
+                                out.extend_from_slice(&next_hash.to_le_bytes());
+                                out.extend_from_slice(&st.1.unwrap().1.to_le_bytes());
+                                out.extend_from_slice(&0u32.to_le_bytes());
+                                seen += 1;
+                                let mut rec = [0u8; 16];
+                                st.1 = st.0.read_exact(&mut rec).ok().map(|()| {
+                                    (
+                                        u64::from_le_bytes(rec[0..8].try_into().unwrap()),
+                                        u32::from_le_bytes(rec[8..12].try_into().unwrap()),
+                                    )
+                                });
+                            }
+                        }
+                        if out.len() >= (1 << 23) {
+                            w.write_all(&out).unwrap();
+                            out.clear();
+                        }
+                    }
+                    assert_eq!(seen, count);
+                    w.write_all(&out).unwrap();
+                    w.flush().unwrap();
+                    w.get_ref().sync_data().unwrap();
+                }
+                std::fs::rename(&tmp_path, discovered_path(count)).unwrap();
+                if base_count != count {
+                    let _ = std::fs::remove_file(discovered_path(base_count));
+                }
+                for (start, _) in &pending {
+                    let _ = std::fs::remove_file(pending_path(*start));
+                }
+                base_count = count;
+                pending.clear();
+                // Sidecar now matches final state.
+                let tmp = format!("{sidecar_path}.tmp");
+                {
+                    let mut f = std::fs::File::create(&tmp).unwrap();
+                    writeln!(f, "{processed} {count} {base_count}").unwrap();
+                    f.sync_data().unwrap();
+                }
+                std::fs::rename(&tmp, &sidecar_path).unwrap();
+            }
             drop(states_writer);
             drop(succh_writer);
             drop(arrays_writer);
-            self.retrograde_external_tail(scratch_prefix, count, succ_count as usize, &root_ids)
+            self.retrograde_external_tail(scratch_prefix, count, succ_count as usize, &root_ids, root_hash)
         }
 
         /// Partitioned external-memory variant of
@@ -3610,7 +3853,7 @@ fn perpetual_dtm_filtered(
             let part_path = |p: usize| format!("{scratch_prefix}-part{p}.bin");
             let mut count = 0usize;
             let mut processed = 0usize;
-            let mut succ_count: u32 = 0;
+            let mut succ_count: u64 = 0;
             let mut states_len: u64 = 0;
             let mut read_offset: u64 = 0;
             let mut root_ids: Vec<(usize, u32)> = Vec::new();
@@ -3618,7 +3861,7 @@ fn perpetual_dtm_filtered(
                 let mut it = text.split_whitespace();
                 let processed: usize = it.next()?.parse().ok()?;
                 let count: usize = it.next()?.parse().ok()?;
-                let succ_count: u32 = it.next()?.parse().ok()?;
+                let succ_count: u64 = it.next()?.parse().ok()?;
                 let states_len: u64 = it.next()?.parse().ok()?;
                 let read_offset: u64 = it.next()?.parse().ok()?;
                 let mut root_ids = Vec::new();
@@ -3661,7 +3904,7 @@ fn perpetual_dtm_filtered(
                 root_ids = rids;
                 for (path, len) in [
                     (&states_path, states_len),
-                    (&succh_path, succ_count as u64 * 8),
+                    (&succh_path, succ_count * 8),
                     (&arrays_path, processed as u64 * 8),
                 ] {
                     std::fs::OpenOptions::new()
@@ -3879,7 +4122,9 @@ fn perpetual_dtm_filtered(
                         let mut rec = [0u8; 8];
                         rec[0..2].copy_from_slice(&t.to_le_bytes());
                         rec[2] = (pos.turn == self.attacker) as u8;
-                        rec[4..8].copy_from_slice(&succ_count.to_le_bytes());
+                        assert!(succ_count < (1u64 << 40), "edges exceed succ_end40");
+                        rec[3] = (succ_count >> 32) as u8;
+                        rec[4..8].copy_from_slice(&(succ_count as u32).to_le_bytes());
                         arrays_writer.write_all(&rec).unwrap();
                     }
                     processed += 1;
@@ -3900,7 +4145,7 @@ fn perpetual_dtm_filtered(
             let n = count;
             let edges = succ_count as usize;
             eprintln!("[retro-part] attacker {} states {n} edges {edges}", self.attacker);
-            self.retrograde_external_tail(scratch_prefix, count, succ_count as usize, &root_ids)
+            self.retrograde_external_tail(scratch_prefix, count, succ_count as usize, &root_ids, 0)
         }
 
         /// External-memory tail shared by partitioned/batch
@@ -3912,9 +4157,55 @@ fn perpetual_dtm_filtered(
             n: usize,
             edges: usize,
             root_ids: &[(usize, u32)],
+            root_hash: u64,
         ) -> Vec<(usize, i32)> {
             use std::io::{BufReader, BufWriter, Read, Write};
             use std::os::unix::fs::FileExt;
+            // Format bounds, checked before any input is deleted:
+            // ids are u32 in succ/pred/layer files; edges are
+            // 40-bit in arrays.bin succ_end, u64 elsewhere.
+            assert!(n <= u32::MAX as usize, "states {n} exceed u32 id format");
+            assert!((edges as u64) < (1u64 << 40), "edges {edges} exceed succ_end40");
+            let attr_manifest_path = format!("{scratch_prefix}-attr-manifest.txt");
+            let attr_resume: Option<(usize, usize)> =
+                std::fs::read_to_string(&attr_manifest_path).ok().and_then(|text| {
+                    let v: Vec<usize> = text.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+                    if v.len() == 4 && v[0] == n && v[1] == edges {
+                        Some((v[2], v[3]))
+                    } else {
+                        None
+                    }
+                });
+            if std::path::Path::new(&attr_manifest_path).exists() {
+                assert!(attr_resume.is_some(), "attr manifest mismatch for n={n} edges={edges}");
+            }
+            // Mark tail entry durably before deleting generation
+            // inputs, so resume re-enters the tail (batch resume
+            // checks this marker) instead of demanding them.
+            {
+                let marker = format!("{scratch_prefix}-tail.marker");
+                let mut f = std::fs::File::create(&marker).unwrap();
+                writeln!(f, "{n} {edges}").unwrap();
+                f.sync_data().unwrap();
+            }
+            // Disk preflight (warn only): tail sort peak is
+            // roughly 32 B/edge + 24 B/state of scratch.
+            if attr_resume.is_none() {
+                if let Ok(out) = std::process::Command::new("df")
+                    .args(["-B1", "--output=avail", scratch_prefix])
+                    .output()
+                {
+                    if let Some(free) = String::from_utf8_lossy(&out.stdout)
+                        .lines().nth(1).and_then(|l| l.trim().parse::<u64>().ok())
+                    {
+                        let peak = 32 * edges as u64 + 24 * n as u64;
+                        eprintln!("[retro-ext] disk free {free} tail peak estimate {peak}");
+                        if free < peak {
+                            eprintln!("[retro-ext] WARNING disk may be insufficient for tail sorts");
+                        }
+                    }
+                }
+            }
             let states_path = format!("{scratch_prefix}-states.bin");
             let succh_path = format!("{scratch_prefix}-succh.bin");
             let succ_path = format!("{scratch_prefix}-succ.bin");
@@ -3945,7 +4236,7 @@ fn perpetual_dtm_filtered(
             let chunked_marker = format!("{scratch_prefix}-{tag}chunked.done");
             let chunk_pairs = 1usize << 25;
             let mut chunk_files: Vec<String> = Vec::new();
-            let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(chunk_pairs);
+            let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(chunk_pairs);
             let resume_chunks = std::path::Path::new(&chunked_marker).exists();
             if resume_chunks {
                 let mut idx = 0usize;
@@ -3959,7 +4250,7 @@ fn perpetual_dtm_filtered(
             }
             let mut f = BufReader::with_capacity(1 << 20, std::fs::File::open(if resume_chunks { "/dev/null" } else { in_path }).unwrap());
             let mut rec = [0u8; 16];
-            let mut flush = |pairs: &mut Vec<(u64, u32)>, chunk_files: &mut Vec<String>| {
+            let mut flush = |pairs: &mut Vec<(u64, u64)>, chunk_files: &mut Vec<String>| {
                 if pairs.is_empty() {
                     return;
                 }
@@ -3970,7 +4261,6 @@ fn perpetual_dtm_filtered(
                 for &(k, v) in pairs.iter() {
                     out.extend_from_slice(&k.to_le_bytes());
                     out.extend_from_slice(&v.to_le_bytes());
-                    out.extend_from_slice(&0u32.to_le_bytes());
                     if out.len() >= (1 << 20) {
                         w.write_all(&out).unwrap();
                         out.clear();
@@ -3984,9 +4274,12 @@ fn perpetual_dtm_filtered(
             loop {
                 match f.read_exact(&mut rec) {
                     Ok(()) => {
+                        // val is u64 in bytes[8..16]; old files
+                        // have zero pad there, so they read back
+                        // identically.
                         pairs.push((
                             u64::from_le_bytes(rec[0..8].try_into().unwrap()),
-                            u32::from_le_bytes(rec[8..12].try_into().unwrap()),
+                            u64::from_le_bytes(rec[8..16].try_into().unwrap()),
                         ));
                         if pairs.len() >= chunk_pairs {
                             flush(&mut pairs, &mut chunk_files);
@@ -4014,7 +4307,7 @@ fn perpetual_dtm_filtered(
                 if r.read_exact(&mut b).is_ok() {
                     heap.push(std::cmp::Reverse((
                         u64::from_le_bytes(b[0..8].try_into().unwrap()),
-                        u32::from_le_bytes(b[8..12].try_into().unwrap()),
+                        u64::from_le_bytes(b[8..16].try_into().unwrap()),
                         i,
                     )));
                 }
@@ -4025,7 +4318,6 @@ fn perpetual_dtm_filtered(
             while let Some(std::cmp::Reverse((k, v, i))) = heap.pop() {
                 out_buf.extend_from_slice(&k.to_le_bytes());
                 out_buf.extend_from_slice(&v.to_le_bytes());
-                out_buf.extend_from_slice(&0u32.to_le_bytes());
                 if out_buf.len() >= (1 << 20) {
                     out.write_all(&out_buf).unwrap();
                     out_buf.clear();
@@ -4034,7 +4326,7 @@ fn perpetual_dtm_filtered(
                 if readers[i].read_exact(&mut b).is_ok() {
                     heap.push(std::cmp::Reverse((
                         u64::from_le_bytes(b[0..8].try_into().unwrap()),
-                        u32::from_le_bytes(b[8..12].try_into().unwrap()),
+                        u64::from_le_bytes(b[8..16].try_into().unwrap()),
                         i,
                     )));
                 }
@@ -4050,6 +4342,7 @@ fn perpetual_dtm_filtered(
                 let _ = std::fs::remove_file(p);
             }
         }
+        if attr_resume.is_none() {
         // --- join successor hashes to ids ---
         {
             // Batch generation already maintains a sorted
@@ -4120,8 +4413,7 @@ fn perpetual_dtm_filtered(
                 for pos in 0..edges {
                     f.read_exact(&mut rec).unwrap();
                     out.extend_from_slice(&rec);
-                    out.extend_from_slice(&(pos as u32).to_le_bytes());
-                    out.extend_from_slice(&0u32.to_le_bytes());
+                    out.extend_from_slice(&(pos as u64).to_le_bytes());
                     if out.len() >= (1 << 20) {
                         w.write_all(&out).unwrap();
                         out.clear();
@@ -4158,7 +4450,7 @@ fn perpetual_dtm_filtered(
                 for _ in 0..edges {
                     ef.read_exact(&mut erec).unwrap();
                     let eh = u64::from_le_bytes(erec[0..8].try_into().unwrap());
-                    let pos = u32::from_le_bytes(erec[8..12].try_into().unwrap());
+                    let pos = u64::from_le_bytes(erec[8..16].try_into().unwrap());
                     while cur_hash < eh {
                         hf.read_exact(&mut hrec).unwrap();
                         cur_hash = u64::from_le_bytes(hrec[0..8].try_into().unwrap());
@@ -4215,7 +4507,7 @@ fn perpetual_dtm_filtered(
             // pred_off counted directly in its mmap file: a RAM
             // Vec<u32> is 5.2 GB at n=1.3B and would OOM.
             let mut pred_off =
-                MmapVec::<u32>::new(std::path::Path::new(&predoff_path), n + 1);
+                MmapVec::<u64>::new(std::path::Path::new(&predoff_path), n + 1);
             {
                 let mut f = std::fs::File::open(&succ_path).unwrap();
                 let mut buf = vec![0u8; 1 << 22];
@@ -4254,10 +4546,11 @@ fn perpetual_dtm_filtered(
                 let mut out = Vec::with_capacity(1 << 20);
                 let mut arec = [0u8; 8];
                 let mut srec = [0u8; 4];
-                let mut prev_end = 0u32;
+                let mut prev_end = 0u64;
                 for src in 0..n {
                     af.read_exact(&mut arec).unwrap();
-                    let end = u32::from_le_bytes(arec[4..8].try_into().unwrap());
+                    let end = u32::from_le_bytes(arec[4..8].try_into().unwrap()) as u64
+                        | (arec[3] as u64) << 32;
                     for _ in prev_end..end {
                         sf.read_exact(&mut srec).unwrap();
                         let t = u32::from_le_bytes(srec);
@@ -4301,15 +4594,31 @@ fn perpetual_dtm_filtered(
             let _ = std::fs::remove_file(&pair_path);
             eprintln!("[retro-part] reverse edges done");
         }
+        } // attr_resume.is_none()
         // --- attractor with on-disk layer queues ---
-        let pred_off = MmapVec::<u32>::open_existing(std::path::Path::new(&predoff_path), n + 1);
+        // Per-state attractor arrays are one mmap struct
+        // (val i16, outdeg u8, flags u8 = 4 B/state) instead of
+        // RAM vecs (3.25 B/state counted against RSS; at
+        // n=1.5B that is ~4.9 GB and OOMs). mmap pages are
+        // evictable. Checkpointed every 4M layer entries:
+        // flush layer writers, msync attr, write manifest
+        // (n, edges, layer, offset-in-layer). Resume continues
+        // at that offset exactly; predecessor updates before it
+        // are durable in the attr file, so no double-decrement.
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Attr {
+            val: i16,
+            outdeg: u8,
+            flags: u8, // bit0 resolved, bit1 attacker turn
+        }
+        let attr_path = format!("{scratch_prefix}-attr.bin");
+        let pred_off = MmapVec::<u64>::open_existing(std::path::Path::new(&predoff_path), n + 1);
+        pred_off.advise_random();
         let pred_file = std::fs::File::open(&pred_path).unwrap();
-        let mut val = vec![-1i16; n];
-        let mut outdeg = vec![0u8; n];
-        let mut resolved = vec![0u64; n.div_ceil(64)];
-        let mut turn_bits = vec![0u64; n.div_ceil(64)];
         let layer_path = |d: usize| format!("{scratch_prefix}-layer{d}.bin");
         let mut layer_writers: Vec<Option<BufWriter<std::fs::File>>> = Vec::new();
+        let resuming = attr_resume.is_some();
         macro_rules! push_layer {
             ($d:expr, $id:expr) => {{
                 let d: i32 = $d;
@@ -4319,9 +4628,16 @@ fn perpetual_dtm_filtered(
                         layer_writers.resize_with(d + 1, || None);
                     }
                     if layer_writers[d].is_none() {
+                        // Append, never truncate: on resume the
+                        // file already holds queued ids. Fresh
+                        // runs delete stale layer files below.
                         layer_writers[d] = Some(BufWriter::with_capacity(
                             1 << 20,
-                            std::fs::File::create(layer_path(d)).unwrap(),
+                            std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(layer_path(d))
+                                .unwrap(),
                         ));
                     }
                     layer_writers[d]
@@ -4332,90 +4648,187 @@ fn perpetual_dtm_filtered(
                 }
             }};
         }
-        {
-            let mut af = BufReader::with_capacity(
-                1 << 20,
-                std::fs::File::open(&arrays_path).unwrap(),
-            );
-            let mut arec = [0u8; 8];
-            let mut prev_end = 0u32;
-            for id in 0..n {
-                af.read_exact(&mut arec).unwrap();
-                let term = i16::from_le_bytes(arec[0..2].try_into().unwrap());
-                let attacker_turn = arec[2] != 0;
-                let end = u32::from_le_bytes(arec[4..8].try_into().unwrap());
-                let deg = end - prev_end;
-                assert!(deg <= u8::MAX as u32, "outdeg {deg}");
-                outdeg[id] = deg as u8;
-                prev_end = end;
-                if attacker_turn {
-                    turn_bits[id >> 6] |= 1u64 << (id & 63);
-                    if term < i16::MAX {
-                        push_layer!(term as i32, id);
+        let (mut attr, start_d, start_offset) = if let Some((d0, off0)) = attr_resume {
+            eprintln!("[retro-ext] resuming attractor layer {d0} offset {off0}");
+            (MmapVec::<Attr>::open_existing(std::path::Path::new(&attr_path), n), d0, off0)
+        } else {
+            // Fresh: remove stale layer files from any prior graph
+            // on this prefix so append-mode writers start clean.
+            if let Some(dir) = std::path::Path::new(scratch_prefix).parent() {
+                let base = std::path::Path::new(scratch_prefix)
+                    .file_name().unwrap().to_string_lossy().to_string();
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for e in rd.flatten() {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if name.starts_with(&format!("{base}-layer")) && name.ends_with(".bin") {
+                            let _ = std::fs::remove_file(e.path());
+                        }
                     }
-                } else {
-                    val[id] = term;
-                    if deg == 0 && term < i16::MAX {
+                }
+            }
+            let mut attr = MmapVec::<Attr>::new(std::path::Path::new(&attr_path), n);
+            {
+                let mut af = BufReader::with_capacity(
+                    1 << 20,
+                    std::fs::File::open(&arrays_path).unwrap(),
+                );
+                let mut arec = [0u8; 8];
+                let mut prev_end = 0u64;
+                for id in 0..n {
+                    af.read_exact(&mut arec).unwrap();
+                    let term = i16::from_le_bytes(arec[0..2].try_into().unwrap());
+                    let attacker_turn = arec[2] != 0;
+                    let end = u32::from_le_bytes(arec[4..8].try_into().unwrap()) as u64
+                        | (arec[3] as u64) << 32;
+                    let deg = end - prev_end;
+                    assert!(deg <= u8::MAX as u64, "outdeg {deg}");
+                    prev_end = end;
+                    attr[id] = Attr {
+                        val: if attacker_turn { -1 } else { term },
+                        outdeg: deg as u8,
+                        flags: if attacker_turn { 2 } else { 0 },
+                    };
+                    if attacker_turn {
+                        if term < i16::MAX {
+                            push_layer!(term as i32, id);
+                        }
+                    } else if deg == 0 && term < i16::MAX {
                         push_layer!(term as i32, id);
                     }
                 }
             }
+            (attr, 0, 0)
+        };
+        attr.advise_random();
+        // Checkpoint closure as a macro (borrows writers+attr).
+        macro_rules! attr_checkpoint {
+            ($d:expr, $off:expr) => {{
+                for w in layer_writers.iter_mut().flatten() {
+                    w.flush().unwrap();
+                    w.get_ref().sync_data().unwrap();
+                }
+                attr.sync();
+                let tmp = format!("{attr_manifest_path}.tmp");
+                {
+                    let mut f = std::fs::File::create(&tmp).unwrap();
+                    writeln!(f, "{n} {edges} {} {}", $d, $off).unwrap();
+                    f.sync_data().unwrap();
+                }
+                std::fs::rename(&tmp, &attr_manifest_path).unwrap();
+                if let Some(dir) = std::path::Path::new(&attr_manifest_path).parent() {
+                    if let Ok(dd) = std::fs::File::open(dir) { let _ = dd.sync_all(); }
+                }
+            }};
         }
-        let turn_of = |id: usize| turn_bits[id >> 6] >> (id & 63) & 1 == 1;
-        let mut d = 0usize;
+        if !resuming {
+            attr_checkpoint!(0, 0);
+        }
+        // Highest existing layer file bounds the loop on resume
+        // (writers vec is rebuilt by pushes, but a resume with
+        // no further pushes must still drain queued layers).
+        let mut max_layer = layer_writers.len();
+        {
+            let mut d = start_d;
+            while std::path::Path::new(&layer_path(d)).exists() || d < layer_writers.len() {
+                max_layer = max_layer.max(d + 1);
+                d += 1;
+                if d > start_d + 100_000 { break; }
+            }
+        }
+        let mut d = start_d;
         let mut pred_buf: Vec<u32> = Vec::new();
-        while d < layer_writers.len() {
-            if let Some(mut w) = layer_writers[d].take() {
+        while d < max_layer || d < layer_writers.len() {
+            let offset0 = if d == start_d { start_offset } else { 0 };
+            if let Some(mut w) = layer_writers.get_mut(d).and_then(|x| x.take()) {
                 w.flush().unwrap();
                 drop(w);
+            }
+            if std::path::Path::new(&layer_path(d)).exists() {
                 let mut f = BufReader::with_capacity(
                     1 << 20,
                     std::fs::File::open(layer_path(d)).unwrap(),
                 );
+                use std::io::{Seek, SeekFrom};
+                f.seek(SeekFrom::Start(offset0 as u64 * 4)).unwrap();
                 let mut rec = [0u8; 4];
+                let mut done_in_layer = offset0;
                 while f.read_exact(&mut rec).is_ok() {
+                    done_in_layer += 1;
                     let id = u32::from_le_bytes(rec) as usize;
-                    if resolved[id >> 6] >> (id & 63) & 1 == 1 {
-                        continue;
-                    }
-                    resolved[id >> 6] |= 1u64 << (id & 63);
-                    val[id] = d as i16;
-                    let (a, b) = (pred_off[id] as usize, pred_off[id + 1] as usize);
-                    if a == b {
-                        continue;
-                    }
-                    pred_buf.resize(b - a, 0);
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            pred_buf.as_mut_ptr() as *mut u8,
-                            (b - a) * 4,
-                        )
-                    };
-                    pred_file.read_exact_at(bytes, (a * 4) as u64).unwrap();
-                    for &p in &pred_buf {
-                        let p = p as usize;
-                        if resolved[p >> 6] >> (p & 63) & 1 == 1 {
-                            continue;
-                        }
-                        if turn_of(p) {
-                            push_layer!(d as i32 + 1, p);
-                        } else {
-                            if (d + 1) as i16 > val[p] {
-                                val[p] = (d + 1) as i16;
+                    if attr[id].flags & 1 == 0 {
+                        attr[id].flags |= 1;
+                        attr[id].val = d as i16;
+                        let (a, b) = (pred_off[id] as usize, pred_off[id + 1] as usize);
+                        if a != b {
+                            pred_buf.resize(b - a, 0);
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    pred_buf.as_mut_ptr() as *mut u8,
+                                    (b - a) * 4,
+                                )
+                            };
+                            pred_file.read_exact_at(bytes, (a * 4) as u64).unwrap();
+                            for &p in &pred_buf {
+                                let p = p as usize;
+                                if attr[p].flags & 1 == 1 {
+                                    continue;
+                                }
+                                if attr[p].flags & 2 == 2 {
+                                    push_layer!(d as i32 + 1, p);
+                                    if d + 2 > max_layer { max_layer = d + 2; }
+                                } else {
+                                    if (d + 1) as i16 > attr[p].val {
+                                        attr[p].val = (d + 1) as i16;
+                                    }
+                                    attr[p].outdeg -= 1;
+                                    if attr[p].outdeg == 0 && attr[p].val < i16::MAX {
+                                        let v = attr[p].val;
+                                        push_layer!(v as i32, p);
+                                        if v as usize + 1 > max_layer { max_layer = v as usize + 1; }
+                                    }
+                                }
                             }
-                            outdeg[p] -= 1;
-                            if outdeg[p] == 0 && val[p] < i16::MAX {
-                                push_layer!(val[p] as i32, p);
-                            }
                         }
+                    }
+                    if done_in_layer % 4_000_000 == 0 {
+                        attr_checkpoint!(d, done_in_layer);
                     }
                 }
+                drop(f);
                 let _ = std::fs::remove_file(layer_path(d));
             }
             if d % 10 == 0 {
                 eprintln!("[retro-part] attractor layer {d}");
             }
             d += 1;
+            attr_checkpoint!(d, 0);
+        }
+        let results: Vec<(usize, i32)> = root_ids
+            .iter()
+            .map(|&(i, id)| {
+                assert!(
+                    attr[id as usize].flags & 1 == 1,
+                    "root {i} unresolved"
+                );
+                (i, attr[id as usize].val as i32)
+            })
+            .collect();
+        // Persist results before deleting scratch: a kill
+        // between here and the caller checkpointing them must
+        // not lose the whole graph (batch entry re-reads this).
+        if root_hash != 0 {
+            let path = format!("{scratch_prefix}-results.txt");
+            let tmp = format!("{path}.tmp");
+            {
+                let mut f = BufWriter::new(std::fs::File::create(&tmp).unwrap());
+                writeln!(f, "{root_hash}").unwrap();
+                for (i, v) in &results {
+                    writeln!(f, "{i} {v}").unwrap();
+                }
+                f.flush().unwrap();
+                f.get_ref().sync_data().unwrap();
+            }
+            std::fs::rename(&tmp, &path).unwrap();
         }
         for p in 0..64 {
             let _ = std::fs::remove_file(format!("{scratch_prefix}-part{p}.bin"));
@@ -4430,19 +4843,18 @@ fn perpetual_dtm_filtered(
             &arrays_path,
             &manifest_path,
             &slotslog_path,
+            &attr_path,
+            &attr_manifest_path,
+            &format!("{scratch_prefix}-pending.txt"),
         ] {
             let _ = std::fs::remove_file(path);
         }
-        root_ids
-            .iter()
-            .map(|&(i, id)| {
-                assert!(
-                    resolved[id as usize >> 6] >> (id & 63) & 1 == 1,
-                    "root {i} unresolved"
-                );
-                (i, val[id as usize] as i32)
-            })
-            .collect()
+        let _ = std::fs::remove_file(format!("{scratch_prefix}-tail.marker"));
+        for tag in ["edge", "pos", "pair", "hashid"] {
+            let _ = std::fs::remove_file(format!("{scratch_prefix}-{tag}.bin.done"));
+            let _ = std::fs::remove_file(format!("{scratch_prefix}-{tag}chunked.done"));
+        }
+        results
         }
 
         /// Shared explicit history-state graph attractor, compact:
@@ -4476,7 +4888,7 @@ fn perpetual_dtm_filtered(
             let mut succ_off: Vec<u32> = vec![0];
             let mut term: Vec<i16> = Vec::new();
             let mut turn_bits: Vec<u64> = Vec::new();
-            let mut succ_count: u32 = 0;
+            let mut succ_count: u64 = 0;
             let mut processed = 0usize;
             let mut states_len: u64 = 0;
             let mut read_offset: u64 = 0;
@@ -4484,7 +4896,7 @@ fn perpetual_dtm_filtered(
                 let mut it = text.split_whitespace();
                 let processed: usize = it.next()?.parse().ok()?;
                 let count: usize = it.next()?.parse().ok()?;
-                let succ_count: u32 = it.next()?.parse().ok()?;
+                let succ_count: u64 = it.next()?.parse().ok()?;
                 let states_len: u64 = it.next()?.parse().ok()?;
                 let read_offset: u64 = it.next()?.parse().ok()?;
                 let mut root_ids = Vec::new();
@@ -4539,7 +4951,7 @@ fn perpetual_dtm_filtered(
                 root_ids = rids;
                 for (path, len) in [
                     (&states_path, states_len),
-                    (&succ_path, succ_count as u64 * 4),
+                    (&succ_path, succ_count * 4),
                     (&arrays_path, processed as u64 * 8),
                 ] {
                     std::fs::OpenOptions::new()
@@ -4761,7 +5173,9 @@ fn perpetual_dtm_filtered(
                     let mut rec = [0u8; 8];
                     rec[0..2].copy_from_slice(&t.to_le_bytes());
                     rec[2] = (pos.turn == self.attacker) as u8;
-                    rec[4..8].copy_from_slice(&succ_count.to_le_bytes());
+                    assert!(succ_count < (1u64 << 40), "edges exceed succ_end40");
+                    rec[3] = (succ_count >> 32) as u8;
+                    rec[4..8].copy_from_slice(&(succ_count as u32).to_le_bytes());
                     arrays_writer.write_all(&rec).unwrap();
                 }
                 processed += 1;

@@ -194,6 +194,27 @@ impl<T: Copy> MmapVec<T> {
             );
         }
     }
+    /// msync MS_SYNC: make mmap writes durable (checkpoint
+    /// contract for file-backed attractor arrays).
+    pub(crate) fn sync(&self) {
+        extern "C" {
+            fn msync(addr: *mut u8, len: usize, flags: i32) -> i32;
+        }
+        let rc = unsafe {
+            msync(self.ptr as *mut u8, self.len * std::mem::size_of::<T>(), 4)
+        };
+        assert_eq!(rc, 0, "msync failed");
+    }
+    /// MADV_RANDOM: access is random (attractor predecessors);
+    /// readahead only evicts useful pages.
+    pub(crate) fn advise_random(&self) {
+        extern "C" {
+            fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+        }
+        unsafe {
+            madvise(self.ptr as *mut u8, self.len * std::mem::size_of::<T>(), 1);
+        }
+    }
     pub(crate) fn len(&self) -> usize {
         self.len
     }
